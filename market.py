@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import zipfile
 import hashlib
 import json
@@ -26,6 +27,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, time as daytime
 
@@ -43,9 +45,10 @@ _BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 _HIST_REFRESH_HOURS = max(1., float(os.getenv('HISTORICAL_REFRESH_HOURS', '12')))
 _FX_REFRESH_HOURS = max(1., float(os.getenv('FX_REFRESH_HOURS', '12')))
 _NSE_OFFICIAL_CLOSE = os.getenv('NSE_OFFICIAL_CLOSE', '1').strip().lower() not in ('0', 'false', 'no')
-_NSE_EOD_COOLDOWN = max(120, int(os.getenv('NSE_EOD_COOLDOWN_SECONDS', '900')))
-_NSE_EOD_RACE_BUDGET = max(0.5, min(4.0, float(os.getenv('NSE_EOD_WAIT_SECONDS', '1.6'))))
+_NSE_EOD_COOLDOWN = max(120, int(os.getenv('NSE_EOD_COOLDOWN_SECONDS', '3600')))
+_NSE_EOD_RACE_BUDGET = max(0.3, min(4.0, float(os.getenv('NSE_EOD_WAIT_SECONDS', '0.9'))))
 _QUOTE_TTL = max(0, int(os.getenv('QUOTE_CACHE_SECONDS', '30')))
+_LOCAL_ROW_TTL = 21600.0  # 6h RAM cache; provider freshness is enforced by entry.fetched vs refresh_hours.
 _NSE_COOLDOWN = max(60, int(os.getenv('NSE_COOLDOWN_SECONDS', '1800')))
 _MAX_WORKERS = max(8, min(24, int(os.getenv('MARKET_FETCH_WORKERS', '20'))))
 # Yahoo-first is much faster when NSE blocks cloud IPs. Set PRICE_SOURCE_PRIORITY=nse
@@ -70,22 +73,55 @@ _fifo_bundle_cache: OrderedDict[str, object] = OrderedDict()
 _cash_bundle_cache: OrderedDict[str, object] = OrderedDict()
 _nse_block_until = 0.0
 _nse_eod_block_until = 0.0
+_nse_eod_slow_until = 0.0
 _nse_eod_missing_dates: dict[str, float] = {}
 _yahoo_crumb_lock = threading.Lock()
 _yahoo_crumb_state: tuple[float, str, dict] | None = None
 _yahoo_crumb_block_until = 0.0
 _prefer_query1_until = 0.0
 _http_local = threading.local()
+# Foreground priority gate so background warm-ups yield to interactive refreshes/charts on low-vCPU hosts.
+_fg_lock = threading.Lock()
+_fg_active = 0
+_fg_last_done = 0.0
 # Separate pools so live quotes and FX never queue behind bulk Yahoo chart fetches or warm-ups.
 _io_pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix='market-io')
 _fx_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='market-fx')
 _quote_pool = ThreadPoolExecutor(max_workers=min(16, _MAX_WORKERS), thread_name_prefix='market-quote')
 _bg_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='market-bg')
-_bg_io_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='market-bg-io')
+_bg_io_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='market-bg-io')
+_warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='market-warm')
 _coord_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='market-coord')
 _pending_io: dict[tuple, Future] = {}
 _pending_charts: dict[tuple, Future] = {}
 _warmed_keys: OrderedDict[tuple, float] = OrderedDict()
+
+
+@contextmanager
+def foreground_request():
+    """Mark an interactive request active so heavy background warm-ups defer."""
+    global _fg_active, _fg_last_done
+    with _fg_lock:
+        _fg_active += 1
+    try:
+        yield
+    finally:
+        with _fg_lock:
+            _fg_active = max(0, _fg_active - 1)
+            _fg_last_done = time.monotonic()
+
+
+def _wait_for_foreground_idle(initial_delay: float = 3.0, settle: float = 1.5, max_wait: float = 30.0) -> None:
+    """Defer heavy background work while user refreshes/charts are active."""
+    deadline = time.monotonic() + max_wait
+    if initial_delay > 0:
+        time.sleep(initial_delay)
+    while time.monotonic() < deadline:
+        with _fg_lock:
+            busy = _fg_active > 0 or (time.monotonic() - _fg_last_done) < settle
+        if not busy:
+            return
+        time.sleep(0.25)
 
 
 def _submit_io(key, function, *args, pool: ThreadPoolExecutor | None = None):
@@ -164,12 +200,24 @@ def _read_cached(keys: list[str]) -> dict[str, _CacheRecord]:
         with _cache_lock:
             for key in missing:
                 item = found.get(key)
-                ttl = 3600.0 if item is not None else _negative_cache_ttl(key, today)
+                ttl = _LOCAL_ROW_TTL if item is not None else _negative_cache_ttl(key, today)
                 _local_rows[key] = (now + ttl, item)
                 _local_rows.move_to_end(key)
             while len(_local_rows) > 450:
                 _local_rows.popitem(last=False)
     return found
+
+
+def _store_local_rows(rows: dict[str, _CacheRecord]) -> None:
+    if not rows:
+        return
+    with _cache_lock:
+        now = time.monotonic()
+        for key, item in rows.items():
+            _local_rows[key] = (now + _LOCAL_ROW_TTL, item)
+            _local_rows.move_to_end(key)
+        while len(_local_rows) > 450:
+            _local_rows.popitem(last=False)
 
 
 def _write_cached(rows: dict[str, _CacheRecord]) -> None:
@@ -200,13 +248,29 @@ def _write_cached(rows: dict[str, _CacheRecord]) -> None:
     )
     with Session.begin() as db:
         db.execute(stmt)
-    with _cache_lock:
-        now = time.monotonic()
-        for key, item in rows.items():
-            _local_rows[key] = (now + 3600.0, item)
-            _local_rows.move_to_end(key)
-        while len(_local_rows) > 450:
-            _local_rows.popitem(last=False)
+    _store_local_rows(rows)
+
+
+def _write_cached_async(rows: dict[str, _CacheRecord]) -> None:
+    """Update RAM immediately and persist market_cache rows asynchronously."""
+    if not rows:
+        return
+    _store_local_rows(rows)
+    snapshot = dict(rows)
+
+    def _persist():
+        try:
+            latest = {}
+            with _cache_lock:
+                for k, item in snapshot.items():
+                    hit = _local_rows.get(k)
+                    cur = hit[1] if hit else None
+                    latest[k] = cur if (cur is not None and cur.fetched >= item.fetched) else item
+            _write_cached(latest)
+        except Exception:
+            _LOG.exception('Could not persist market cache batch asynchronously')
+
+    _bg_pool.submit(_persist)
 
 
 def _record_ord_arrays(record: _CacheRecord | None) -> tuple[np.ndarray, np.ndarray]:
@@ -354,37 +418,45 @@ def _yahoo_chart(ticker: str, params: dict, timeout: tuple[float, float] = (1.6,
 
 def _positive_price(value) -> float | None:
     try:
-        price = float(str(value).replace(',', ''))
+        raw = str(value)
+        price = float(raw.replace(',', '') if ',' in raw else raw)
     except (TypeError, ValueError):
         return None
-    return round(price, 8) if np.isfinite(price) and price > 0 else None
+    return round(price, 8) if math.isfinite(price) and price > 0 else None
 
 
-def _get_yahoo_crumb() -> tuple[str, dict] | None:
+def _get_yahoo_crumb(min_remaining: float = 0.0) -> tuple[str, dict] | None:
     """Acquire and cache a Yahoo Finance session cookie + crumb for batch v7 quotes."""
     global _yahoo_crumb_state, _yahoo_crumb_block_until
     now = time.monotonic()
     with _yahoo_crumb_lock:
-        if _yahoo_crumb_state and _yahoo_crumb_state[0] > now:
+        if _yahoo_crumb_state and _yahoo_crumb_state[0] > now + min_remaining:
             return _yahoo_crumb_state[1], _yahoo_crumb_state[2]
         if now < _yahoo_crumb_block_until:
-            return None
+            return (_yahoo_crumb_state[1], _yahoo_crumb_state[2]) if (_yahoo_crumb_state and _yahoo_crumb_state[0] > now) else None
         hard_block = False
         try:
-            sess = requests.Session()
-            sess.headers.update({'User-Agent': _BROWSER_UA, 'Accept': '*/*'})
-            # fc.yahoo.com returns 404 while setting the required A3 cookie.
-            sess.get('https://fc.yahoo.com', timeout=(1.2, 2.0), allow_redirects=True)
+            # Grab the A3 cookie on a clean ephemeral session, then call getcrumb via _http()
+            # so this thread keeps a warmed TLS socket ready for /v7/finance/quote.
+            with requests.Session() as fc_sess:
+                fc_sess.headers.update({'User-Agent': _BROWSER_UA, 'Accept': '*/*'})
+                fc_sess.get('https://fc.yahoo.com', timeout=(0.85, 1.8), allow_redirects=True)
+                cookies = fc_sess.cookies.get_dict()
+            crumb_headers = {'User-Agent': _BROWSER_UA, 'Accept': '*/*'}
             for host in _yahoo_hosts():
                 try:
-                    resp = sess.get(f'https://{host}/v1/test/getcrumb', timeout=(1.2, 2.0))
+                    resp = _http().get(
+                        f'https://{host}/v1/test/getcrumb',
+                        headers=crumb_headers,
+                        cookies=cookies,
+                        timeout=(0.85, 1.8),
+                    )
                 except requests.RequestException:
                     _note_yahoo_host_fail(host)
                     continue
                 if resp.status_code == 200:
                     crumb = (resp.text or '').strip()
                     if crumb and len(crumb) < 64 and '<' not in crumb:
-                        cookies = sess.cookies.get_dict()
                         _yahoo_crumb_state = (time.monotonic() + 3600, crumb, cookies)
                         return crumb, cookies
                 if resp.status_code in (401, 403):
@@ -395,7 +467,7 @@ def _get_yahoo_crumb() -> tuple[str, dict] | None:
         except requests.RequestException:
             pass
         _yahoo_crumb_block_until = time.monotonic() + (600.0 if hard_block else 15.0)
-        return None
+        return (_yahoo_crumb_state[1], _yahoo_crumb_state[2]) if (_yahoo_crumb_state and _yahoo_crumb_state[0] > now) else None
 
 
 def _invalidate_yahoo_crumb(cooldown: float = 600.0) -> None:
@@ -437,7 +509,7 @@ def _fetch_yahoo_batch(tickers: list[str]) -> dict[str, dict]:
                     params=params,
                     headers=headers,
                     cookies=cookies,
-                    timeout=(1.2, 2.5),
+                    timeout=(0.85, 2.2),
                 )
             except requests.RequestException:
                 _note_yahoo_host_fail(host)
@@ -525,40 +597,55 @@ def _parse_nse_bhavcopy(content: bytes, report_day: date) -> dict[str, float]:
     """Parse the NSE UDiFF equity bhavcopy; use ClsPric, never LastPric."""
     if not content or len(content) > 5_000_000:
         raise ValueError('Unexpected NSE report size')
+    valid_days = {
+        report_day.strftime('%Y-%m-%d'),
+        report_day.strftime('%d-%b-%Y').upper(),
+        report_day.strftime('%d/%m/%Y'),
+        report_day.strftime('%Y%m%d'),
+    }
+    ranks = {'EQ': 0, 'BE': 1, 'BZ': 2, 'SM': 3}
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         names = [i for i in archive.infolist() if i.filename.lower().endswith('.csv') and not i.is_dir()]
         if len(names) != 1 or names[0].file_size > 10_000_000:
             raise ValueError('Unexpected NSE report contents')
-        with archive.open(names[0]) as raw:
-            reader = csv.DictReader(io.TextIOWrapper(raw, encoding='utf-8-sig', newline=''))
-            fields = set(reader.fieldnames or [])
-            required = {'TckrSymb', 'SctySrs', 'ClsPric'}
-            if not required <= fields or not ({'TradDt', 'BizDt'} & fields):
-                raise ValueError('NSE close columns absent from report')
-            quotes: dict[str, tuple[int, float]] = {}
-            for row in reader:
-                symbol = str(row.get('TckrSymb') or '').strip().upper()
-                series = str(row.get('SctySrs') or '').strip().upper()
-                if not symbol or not series or len(symbol) > 40:
-                    continue
-                raw_day = str(row.get('TradDt') or row.get('BizDt') or '').strip()
-                if not raw_day:
-                    continue
-                parsed = None
-                for fmt in ('%Y-%m-%d', '%d-%b-%Y', '%d/%m/%Y', '%Y%m%d'):
-                    try:
-                        parsed = datetime.strptime(raw_day[:11] if fmt == '%d-%b-%Y' else raw_day[:10], fmt).date()
-                        break
-                    except ValueError:
-                        pass
-                if parsed != report_day:
-                    continue
-                value = _positive_price(row.get('ClsPric'))
-                if value is None:
-                    continue
-                rank = {'EQ': 0, 'BE': 1, 'BZ': 2, 'SM': 3}.get(series, 9)
-                if symbol not in quotes or rank < quotes[symbol][0]:
-                    quotes[symbol] = (rank, value)
+        text = archive.read(names[0]).decode('utf-8-sig')
+    reader = csv.reader(io.StringIO(text, newline=''))
+    header = next(reader, None) or []
+    col_idx = {name.strip(): idx for idx, name in enumerate(header)}
+    if not {'TckrSymb', 'SctySrs', 'ClsPric'} <= col_idx.keys() or not ({'TradDt', 'BizDt'} & col_idx.keys()):
+        raise ValueError('NSE close columns absent from report')
+    i_sym = col_idx['TckrSymb']
+    i_ser = col_idx['SctySrs']
+    i_cls = col_idx['ClsPric']
+    i_trad = col_idx.get('TradDt', -1)
+    i_biz = col_idx.get('BizDt', -1)
+    min_len = max(i_sym, i_ser, i_cls, i_trad, i_biz) + 1
+    quotes: dict[str, tuple[int, float]] = {}
+    for row in reader:
+        if len(row) < min_len:
+            continue
+        symbol = row[i_sym].strip().upper()
+        series = row[i_ser].strip().upper()
+        if not symbol or not series or len(symbol) > 40:
+            continue
+        raw_day = (row[i_trad].strip() if i_trad >= 0 else '') or (row[i_biz].strip() if i_biz >= 0 else '')
+        if not raw_day:
+            continue
+        d_u = raw_day[:11].upper()
+        if d_u[:10] not in valid_days and d_u not in valid_days and d_u[:8] not in valid_days:
+            continue
+        raw_px = row[i_cls]
+        try:
+            price = float(raw_px.replace(',', '') if ',' in raw_px else raw_px)
+        except ValueError:
+            continue
+        if not (math.isfinite(price) and price > 0):
+            continue
+        value = round(price, 8)
+        rank = ranks.get(series, 9)
+        prev = quotes.get(symbol)
+        if prev is None or rank < prev[0]:
+            quotes[symbol] = (rank, value)
     if not quotes:
         raise ValueError('NSE report contained no valid official closing prices')
     return {sym: val for sym, (_, val) in quotes.items()}
@@ -568,31 +655,46 @@ def _parse_nse_full_csv(content: bytes, report_day: date) -> dict[str, float]:
     """Official NSE full bhavcopy fallback; CLOSE_PRICE != LAST_PRICE."""
     if not content or len(content) > 2_000_000:
         raise ValueError('Unexpected full bhavcopy size')
+    valid_days = {
+        report_day.strftime('%d-%b-%Y').upper(),
+        report_day.strftime('%d-%b-%y').upper(),
+        report_day.strftime('%Y-%m-%d'),
+    }
+    ranks = {'EQ': 0, 'BE': 1, 'BZ': 2, 'SM': 3}
     text = content.decode('utf-8-sig')
-    reader = csv.DictReader(io.StringIO(text, newline=''))
-    if not {'SYMBOL', 'SERIES', 'DATE1', 'CLOSE_PRICE'} <= set(reader.fieldnames or []):
+    reader = csv.reader(io.StringIO(text, newline=''))
+    header = next(reader, None) or []
+    col_idx = {name.strip(): idx for idx, name in enumerate(header)}
+    if not {'SYMBOL', 'SERIES', 'DATE1', 'CLOSE_PRICE'} <= col_idx.keys():
         raise ValueError('Full bhavcopy header is invalid')
-    prices = {}
+    i_sym = col_idx['SYMBOL']
+    i_ser = col_idx['SERIES']
+    i_day = col_idx['DATE1']
+    i_cls = col_idx['CLOSE_PRICE']
+    min_len = max(i_sym, i_ser, i_day, i_cls) + 1
+    prices: dict[str, tuple[int, float]] = {}
     for row in reader:
-        symbol = str(row.get('SYMBOL') or '').strip().upper()
-        series = str(row.get('SERIES') or '').strip().upper()
-        raw_day = str(row.get('DATE1') or '').strip()
-        parsed = None
-        for fmt in ('%d-%b-%Y', '%d-%b-%y', '%Y-%m-%d'):
-            try:
-                parsed = datetime.strptime(raw_day, fmt).date()
-                break
-            except ValueError:
-                pass
-        if parsed != report_day or not symbol:
+        if len(row) < min_len:
             continue
-        price = _positive_price(row.get('CLOSE_PRICE'))
-        if price is None:
+        symbol = row[i_sym].strip().upper()
+        if not symbol:
             continue
-        rank = {'EQ': 0, 'BE': 1, 'BZ': 2, 'SM': 3}.get(series, 9)
+        raw_day = row[i_day].strip().upper()
+        if raw_day not in valid_days:
+            continue
+        raw_px = row[i_cls]
+        try:
+            price = float(raw_px.replace(',', '') if ',' in raw_px else raw_px)
+        except ValueError:
+            continue
+        if not (math.isfinite(price) and price > 0):
+            continue
+        value = round(price, 8)
+        series = row[i_ser].strip().upper()
+        rank = ranks.get(series, 9)
         existing = prices.get(symbol)
         if existing is None or rank < existing[0]:
-            prices[symbol] = (rank, price)
+            prices[symbol] = (rank, value)
     if not prices:
         raise ValueError('No official NSE close prices in full bhavcopy')
     return {sym: value for sym, (_, value) in prices.items()}
@@ -607,10 +709,10 @@ def _download_nse_bhavcopy(day: date) -> dict[str, float]:
         'Accept': 'application/zip,text/csv,*/*',
         'Referer': 'https://www.nseindia.com/',
     }
-    response = _http().get(url, headers=headers, timeout=(1.4, 2.5))
+    response = _http().get(url, headers=headers, timeout=(1.0, 2.0))
     if response.status_code == 404:
         alternate = f'https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{day:%d%m%Y}.csv'
-        fallback = _http().get(alternate, headers=headers, timeout=(1.4, 2.5))
+        fallback = _http().get(alternate, headers=headers, timeout=(1.0, 2.0))
         fallback.raise_for_status()
         return _parse_nse_full_csv(fallback.content, day)
     response.raise_for_status()
@@ -625,7 +727,7 @@ def _cached_nse_eod() -> tuple[date | None, dict[str, float]]:
     for day in days:
         item = cached.get(keys[day])
         if item and item.values:
-            return day, dict(item.values)
+            return day, item.values
     return None, {}
 
 
@@ -641,7 +743,7 @@ def _load_latest_nse_eod() -> tuple[date | None, dict[str, float]]:
         key = keys[day]
         item = cached.get(key)
         if item and item.values:
-            return day, dict(item.values)
+            return day, item.values
         with _cache_lock:
             if now < _nse_eod_block_until:
                 return None, {}
@@ -653,7 +755,7 @@ def _load_latest_nse_eod() -> tuple[date | None, dict[str, float]]:
         try:
             begin = time.perf_counter()
             prices = _download_nse_bhavcopy(day)
-            _write_cached({key: _CacheRecord(day, day, datetime.now(timezone.utc), prices)})
+            _write_cached_async({key: _CacheRecord(day, day, datetime.now(timezone.utc), prices)})
             _LOG.info('market.nse_official_close seconds=%.2f day=%s symbols=%d',
                       time.perf_counter() - begin, day, len(prices))
             return day, prices
@@ -681,6 +783,7 @@ def _load_latest_nse_eod() -> tuple[date | None, dict[str, float]]:
 
 def _nse_official_quotes(tickers: list[str], report: Future | None = None,
                          timeout: float | None = None) -> dict[str, dict]:
+    global _nse_eod_slow_until
     if not tickers:
         return {}
     if report is None:
@@ -690,6 +793,8 @@ def _nse_official_quotes(tickers: list[str], report: Future | None = None,
     try:
         day, closes = report.result(timeout=timeout)
     except FuturesTimeout:
+        with _cache_lock:
+            _nse_eod_slow_until = time.monotonic() + 180.0
         return {}
     except Exception:
         _LOG.exception('Unable to retrieve NSE closing prices; using fallback')
@@ -740,9 +845,9 @@ def _fetch_nse_quote(ticker: str) -> dict:
     try:
         with requests.Session() as session:
             session.headers.update(headers)
-            session.get('https://www.nseindia.com/', timeout=(1.4, 2.4)).raise_for_status()
+            session.get('https://www.nseindia.com/', timeout=(1.0, 1.5)).raise_for_status()
             response = session.get('https://www.nseindia.com/api/quote-equity',
-                                   params={'symbol': symbol}, timeout=(1.4, 2.4))
+                                   params={'symbol': symbol}, timeout=(1.0, 1.5))
             response.raise_for_status()
             data = response.json()
     except (requests.RequestException, ValueError):
@@ -762,7 +867,7 @@ def _fetch_nse_quote(ticker: str) -> dict:
 def _fetch_yahoo_latest(ticker: str) -> dict:
     """Fetch compact metadata quote first (~1 KB); fall back to 5d/1d only if needed."""
     info = _yahoo_chart(ticker, {'range': '1d', 'interval': '1d', 'includePrePost': 'false'},
-                        timeout=(1.4, 2.6))
+                        timeout=(0.85, 2.2))
     meta = info.get('meta') or {}
     if ticker.upper().endswith('.NS') and str(meta.get('currency', '')).upper() != 'INR':
         raise ValueError('Yahoo returned a non-INR quote for an NSE stock')
@@ -772,7 +877,7 @@ def _fetch_yahoo_latest(ticker: str) -> dict:
         price = next((_positive_price(x) for x in reversed(candles) if _positive_price(x)), None)
     if price is None:
         info = _yahoo_chart(ticker, {'range': '5d', 'interval': '1d', 'includePrePost': 'false'},
-                            timeout=(1.4, 2.6))
+                            timeout=(0.85, 2.2))
         meta = info.get('meta') or {}
         if ticker.upper().endswith('.NS') and str(meta.get('currency', '')).upper() != 'INR':
             raise ValueError('Yahoo returned a non-INR quote for an NSE stock')
@@ -867,8 +972,11 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
 
         if report is not None and indian:
             # Give NSE EOD at most a short remaining window so a slow cloud host never stalls refresh.
-            remaining_budget = max(0.05, _NSE_EOD_RACE_BUDGET - (time.perf_counter() - begin))
-            official = _nse_official_quotes(indian, report, timeout=remaining_budget)
+            if time.monotonic() < _nse_eod_slow_until and not report.done():
+                official = {}
+            else:
+                remaining_budget = 0.0 if report.done() else max(0.05, _NSE_EOD_RACE_BUDGET - (time.perf_counter() - begin))
+                official = _nse_official_quotes(indian, report, timeout=remaining_budget)
             if official:
                 quotes.update(official)
                 for ticker in official:
@@ -889,31 +997,51 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
     return quotes, errors
 
 
-def warm_quote_providers(has_nse: bool = True) -> None:
-    """Non-blocking warm-up of Yahoo v7 crumb and (when EOD) NSE bhavcopy before user refreshes."""
-    def _run():
-        try:
-            _get_yahoo_crumb()
-        except Exception:
-            pass
-        if has_nse and _NSE_OFFICIAL_CLOSE and not _nse_trading_window():
+def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
+    """Non-blocking parallel warm-up of Yahoo v7 crumb and (when EOD) NSE bhavcopy."""
+    now = time.monotonic()
+    mode = 'live' if _nse_trading_window() else 'eod'
+    min_rem = 900.0 if proactive else 0.0
+    need_crumb = (
+        now >= _yahoo_crumb_block_until
+        and (_yahoo_crumb_state is None or _yahoo_crumb_state[0] <= now + min_rem)
+    )
+    need_nse = bool(has_nse and _NSE_OFFICIAL_CLOSE and mode == 'eod' and now >= _nse_eod_block_until)
+    if not need_crumb and not need_nse:
+        return
+
+    warm_key = ('quote-warm', bool(has_nse), mode, bool(proactive))
+    ttl = 600.0 if proactive else 180.0
+    with _cache_lock:
+        if _warmed_keys.get(warm_key, 0.0) > now:
+            return
+        _warmed_keys[warm_key] = now + ttl
+        _warmed_keys.move_to_end(warm_key)
+        while len(_warmed_keys) > 64:
+            _warmed_keys.popitem(last=False)
+
+    if need_crumb:
+        def _warm_crumb():
             try:
-                day, closes = _cached_nse_eod()
+                _get_yahoo_crumb(min_remaining=min_rem)
+            except Exception:
+                pass
+        _bg_pool.submit(_warm_crumb)
+
+    if need_nse:
+        def _warm_nse():
+            try:
+                day, _ = _cached_nse_eod()
                 if not day and time.monotonic() >= _nse_eod_block_until:
                     _submit_io(('nse-report', datetime.now(_IST).date()), _load_latest_nse_eod, pool=_quote_pool)
             except Exception:
                 pass
+        _bg_pool.submit(_warm_nse)
 
-    now = time.monotonic()
-    warm_key = ('quote-warm', bool(has_nse), 'live' if _nse_trading_window() else 'eod')
-    with _cache_lock:
-        if _warmed_keys.get(warm_key, 0.0) > now:
-            return
-        _warmed_keys[warm_key] = now + 300.0
-        _warmed_keys.move_to_end(warm_key)
-        while len(_warmed_keys) > 64:
-            _warmed_keys.popitem(last=False)
-    _bg_pool.submit(_run)
+
+def keep_providers_warm() -> None:
+    """Called from startup and /health keep-alive pings to keep quote providers warm during long idle spans."""
+    warm_quote_providers(has_nse=True, proactive=True)
 
 
 def _fetch_chart(ticker: str, start: date, end: date) -> dict:
@@ -944,6 +1072,7 @@ def _series_records_with_windows(
     provider,
     *,
     pool: ThreadPoolExecutor | None = None,
+    async_write: bool = False,
 ) -> tuple[dict[str, _CacheRecord], dict[str, str]]:
     """Batch fetch per-symbol date windows using cache records directly (zero dict copying).
 
@@ -1038,15 +1167,15 @@ def _series_records_with_windows(
             else:
                 errors[symbol] = 'No historical quotes available'
         if ram_only:
-            with _cache_lock:
-                now_m = time.monotonic()
-                for key, item in ram_only.items():
-                    _local_rows[key] = (now_m + 3600.0, item)
-                    _local_rows.move_to_end(key)
-        try:
-            _write_cached(to_save)
-        except Exception:
-            _LOG.exception('Could not persist market cache batch')
+            _store_local_rows(ram_only)
+        if to_save:
+            if async_write:
+                _write_cached_async(to_save)
+            else:
+                try:
+                    _write_cached(to_save)
+                except Exception:
+                    _LOG.exception('Could not persist market cache batch')
         _LOG.info('market.historical_fetch seconds=%.2f symbols=%d windows=%d errors=%d',
                   time.perf_counter()-begin, len(jobs), len(future_map), len(errors))
     return result, errors
@@ -1067,7 +1196,8 @@ def get_prices(tickers: list[str], start: date, end: date, force: bool = False) 
                               force, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool)
 
 
-def _fetch_fx_series(ccy: str, base: str, start: date, end: date) -> dict:
+def _fetch_fx_series(ccy: str, base: str, start: date, end: date,
+                     timeout: tuple[float, float] = (1.5, 3.8)) -> dict:
     if ccy == base:
         return {}
     src = 'GBP' if ccy == 'GBX' else ccy
@@ -1076,7 +1206,7 @@ def _fetch_fx_series(ccy: str, base: str, start: date, end: date) -> dict:
         factor = (0.01 if ccy == 'GBX' else 1)/(0.01 if base == 'GBX' else 1)
         return {str(d.date()): factor for d in pd.date_range(start, end)}
     url = f'https://api.frankfurter.dev/v1/{start.isoformat()}..{end.isoformat()}'
-    response = _http().get(url, params={'base': src, 'symbols': dest}, timeout=(1.5, 3.8))
+    response = _http().get(url, params={'base': src, 'symbols': dest}, timeout=timeout)
     response.raise_for_status()
     raw = response.json().get('rates', {})
     factor = (0.01 if ccy == 'GBX' else 1)/(0.01 if base == 'GBX' else 1)
@@ -1091,14 +1221,18 @@ def _get_fx_records(
     force: bool = False,
     expand_start: date | None = None,
     pool: ThreadPoolExecutor | None = None,
+    *,
+    async_write: bool = False,
+    timeout: tuple[float, float] = (1.5, 3.8),
 ) -> tuple[dict[str, _CacheRecord], dict[str, str]]:
     names = list(dict.fromkeys(currencies))
     keys = {ccy: f'fx:{ccy}:{base}' for ccy in names if ccy != base}
     bounds = {ccy: (start, end, expand_start) for ccy in keys}
     return _series_records_with_windows(
         keys, bounds, force, _FX_REFRESH_HOURS,
-        lambda ccy, a, b: _fetch_fx_series(ccy, base, a, b),
+        lambda ccy, a, b: _fetch_fx_series(ccy, base, a, b, timeout=timeout),
         pool=pool or _fx_pool,
+        async_write=async_write,
     )
 
 
@@ -1115,7 +1249,10 @@ def get_fx_series(currencies: list[str], base: str, start: date, end: date,
 def spot_rates(currencies: list[str], base: str, force: bool = False) -> tuple[dict[str, float], list[str]]:
     today = date.today()
     today_iso = today.isoformat()
-    records, _ = _get_fx_records(currencies, base, today - timedelta(days=8), today, force=force)
+    records, _ = _get_fx_records(
+        currencies, base, today - timedelta(days=8), today,
+        force=force, async_write=True, timeout=(1.0, 2.2),
+    )
     rates, warnings = {}, []
     for ccy in currencies:
         if ccy == base:
@@ -2233,6 +2370,7 @@ def warm_history_cache(
 
     def _run():
         try:
+            _wait_for_foreground_idle(initial_delay=3.5, settle=1.5, max_wait=30.0)
             end = date.today()
             first_dates = []
             ccys: list[str] = []
@@ -2270,7 +2408,7 @@ def warm_history_cache(
         except Exception:
             _LOG.debug('Background history warm-up skipped', exc_info=True)
 
-    _bg_pool.submit(_run)
+    _warm_pool.submit(_run)
 
 
 def _calculate_portfolio_history(df: pd.DataFrame, base: str, span: str) -> dict:

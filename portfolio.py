@@ -4,9 +4,11 @@ No I/O or web requests in this module. Currency conversion occurs in market.py.
 """
 from __future__ import annotations
 from collections import deque
+import csv
 from dataclasses import dataclass
 from datetime import date, datetime
 from io import StringIO
+import math
 import uuid
 import numpy as np
 import pandas as pd
@@ -67,13 +69,54 @@ def read_trades(csv_text: str) -> pd.DataFrame:
     return d[INPUT_COLS+['trade_id']].copy()
 
 
+def _fmt_num_col(series: pd.Series) -> list[str]:
+    vals = series.tolist()
+    fmt = '%.10g'.__mod__
+    try:
+        return [fmt(v) if math.isfinite(v) else '' for v in vals]
+    except TypeError:
+        out = []
+        for v in vals:
+            try:
+                f = float(v)
+                out.append(fmt(f) if math.isfinite(f) else '')
+            except (TypeError, ValueError):
+                out.append('')
+        return out
+
+
 def to_csv(d: pd.DataFrame, include_ids: bool = True) -> str:
     cols = INPUT_COLS + (['trade_id'] if include_ids else [])
-    df = d.copy()
-    if df.empty:
-        return pd.DataFrame(columns=cols).to_csv(index=False, sep=';')
-    df['trade_date'] = pd.to_datetime(df.trade_date).dt.strftime('%Y-%m-%d %H:%M')
-    return df[cols].to_csv(index=False, sep=';', float_format='%.10g')
+    if d.empty:
+        return ';'.join(cols) + '\n'
+    out = StringIO()
+    writer = csv.writer(out, delimiter=';', lineterminator='\n')
+    writer.writerow(cols)
+    dt_col = d['trade_date']
+    if not pd.api.types.is_datetime64_any_dtype(dt_col):
+        dt_col = pd.to_datetime(dt_col)
+    dates = [
+        s.replace('T', ' ') if s != 'NaT' else ''
+        for s in np.datetime_as_string(dt_col.to_numpy(dtype='datetime64[m]'), unit='m').tolist()
+    ]
+    rows = zip(
+        dates,
+        d['asset'].tolist(),
+        d['asset_type'].tolist(),
+        d['side'].tolist(),
+        _fmt_num_col(d['quantity']),
+        _fmt_num_col(d['price_trade_ccy']),
+        d['trade_ccy'].tolist(),
+        _fmt_num_col(d['charges_trade_ccy']),
+        _fmt_num_col(d['stt_trade_ccy']),
+        _fmt_num_col(d['fx_to_base']),
+        d['ticker'].tolist(),
+        _fmt_num_col(d['last_price_trade_ccy']),
+        _fmt_num_col(d['last_price_base']),
+        *([d['trade_id'].tolist()] if include_ids else ()),
+    )
+    writer.writerows(rows)
+    return out.getvalue()
 
 
 def ensure_valid_trade(item: dict) -> dict:

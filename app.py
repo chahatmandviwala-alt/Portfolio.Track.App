@@ -5,11 +5,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
-import hashlib, base64, hmac, os, re, secrets, threading
+import hashlib, base64, hmac, logging, os, re, secrets, threading, time
 from pathlib import Path
 import uuid
 from concurrent.futures import Future
-from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Query, BackgroundTasks
+from fastapi import FastAPI, Request, Response, Depends, HTTPException, UploadFile, File, Query, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, RedirectResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -28,6 +28,7 @@ from storage import (
     init_db, get_portfolio, get_cash_ledger, touch,
 )
 
+_LOG = logging.getLogger('uvicorn.error')
 BASE = Path(__file__).parent
 SESSION_SECRET = os.getenv('SESSION_SECRET', 'local-dev-only-not-for-production-change-this')
 app = FastAPI(title='Track portfolio API', docs_url=None, redoc_url=None)
@@ -54,6 +55,7 @@ def startup():
     if os.getenv('APP_ENV') == 'production' and SESSION_SECRET.startswith('local-dev-only'):
         raise RuntimeError('Production requires a strong SESSION_SECRET environment variable')
     init_db()
+    market.keep_providers_warm()
 
 
 def session_user(request: Request) -> str:
@@ -335,6 +337,106 @@ def load_cash_state(user: str, db: DBSession) -> tuple[CashMeta, CashData]:
             _pending_parse.pop(parse_key, None)
 
 
+def load_user_states(user: str, db: DBSession) -> tuple[PortfolioMeta, Ledger, CashMeta, CashData]:
+    """Fetch both portfolio & cash metadata in ONE SQL query, skipping CSV downloads on RAM hits."""
+    row = db.execute(
+        select(
+            Portfolio.base_currency,
+            Portfolio.version,
+            Portfolio.updated_at,
+            func.length(Portfolio.csv_text),
+            CashLedger.version,
+            CashLedger.updated_at,
+            func.length(CashLedger.csv_text),
+        )
+        .select_from(Portfolio)
+        .outerjoin(CashLedger, CashLedger.user_key == Portfolio.user_key)
+        .where(Portfolio.user_key == user)
+    ).first()
+    if row is None or row[4] is None:
+        p_meta, ledger = load_portfolio_state(user, db)
+        c_meta, cash_data = load_cash_state(user, db)
+        return p_meta, ledger, c_meta, cash_data
+
+    base_ccy, p_ver, p_upd, p_len = row[0], int(row[1]), row[2], int(row[3] or 0)
+    c_ver, c_upd, c_len = int(row[4]), row[5], int(row[6] or 0)
+    p_meta = PortfolioMeta(user, base_ccy, p_ver, p_upd)
+    c_meta = CashMeta(user, c_ver, c_upd)
+    p_mkey = (user, p_ver, _meta_stamp(p_upd), p_len)
+    c_mkey = (user, c_ver, _meta_stamp(c_upd), c_len)
+    p_pkey = ('inv', p_mkey)
+    c_pkey = ('cash', c_mkey)
+
+    p_hit = c_hit = None
+    p_pending = c_pending = None
+    p_leader = c_leader = False
+    with _ledger_lock:
+        p_hit = _ledger_meta_cache.get(p_mkey)
+        if p_hit is not None:
+            _ledger_meta_cache.move_to_end(p_mkey)
+        else:
+            p_pending = _pending_parse.get(p_pkey)
+            p_leader = p_pending is None
+            if p_leader:
+                p_pending = _pending_parse[p_pkey] = Future()
+
+        c_hit = _cash_meta_cache.get(c_mkey)
+        if c_hit is not None:
+            _cash_meta_cache.move_to_end(c_mkey)
+        else:
+            c_pending = _pending_parse.get(c_pkey)
+            c_leader = c_pending is None
+            if c_leader:
+                c_pending = _pending_parse[c_pkey] = Future()
+
+    try:
+        if p_leader and c_leader:
+            csv_row = db.execute(
+                select(Portfolio.csv_text, CashLedger.csv_text)
+                .select_from(Portfolio)
+                .join(CashLedger, CashLedger.user_key == Portfolio.user_key)
+                .where(Portfolio.user_key == user)
+            ).first()
+            p_csv = (csv_row[0] or '') if csv_row else ''
+            c_csv = (csv_row[1] or '') if csv_row else ''
+            p_hit = Ledger(engine.read_trades(p_csv))
+            _store_ledger(user, p_csv, p_hit, version=p_ver, updated_at=p_upd)
+            p_pending.set_result(p_hit)
+            c_hit = CashData(cash_engine.read_cash_txns(c_csv))
+            _store_cash(user, c_csv, c_hit, version=c_ver, updated_at=c_upd)
+            c_pending.set_result(c_hit)
+        else:
+            if p_leader:
+                p_csv = db.scalar(select(Portfolio.csv_text).where(Portfolio.user_key == user)) or ''
+                p_hit = Ledger(engine.read_trades(p_csv))
+                _store_ledger(user, p_csv, p_hit, version=p_ver, updated_at=p_upd)
+                p_pending.set_result(p_hit)
+            if c_leader:
+                c_csv = db.scalar(select(CashLedger.csv_text).where(CashLedger.user_key == user)) or ''
+                c_hit = CashData(cash_engine.read_cash_txns(c_csv))
+                _store_cash(user, c_csv, c_hit, version=c_ver, updated_at=c_upd)
+                c_pending.set_result(c_hit)
+    except BaseException as exc:
+        if p_leader and p_pending is not None and not p_pending.done():
+            p_pending.set_exception(exc)
+        if c_leader and c_pending is not None and not c_pending.done():
+            c_pending.set_exception(exc)
+        raise
+    finally:
+        if p_leader or c_leader:
+            with _ledger_lock:
+                if p_leader:
+                    _pending_parse.pop(p_pkey, None)
+                if c_leader:
+                    _pending_parse.pop(c_pkey, None)
+
+    if p_hit is None:
+        p_hit = p_pending.result()
+    if c_hit is None:
+        c_hit = c_pending.result()
+    return p_meta, p_hit, c_meta, c_hit
+
+
 def quote_tickers(ledger: Ledger) -> tuple[str, ...]:
     if ledger.tickers is None:
         ledger.tickers = ledger.get_summary_state().open_tickers
@@ -371,6 +473,7 @@ def page():
 
 @app.api_route('/health', methods=['GET', 'HEAD'])
 def health():
+    market.keep_providers_warm()
     return JSONResponse(content={'ok': True}, status_code=200)
 
 
@@ -390,8 +493,8 @@ def me(
         }
     name = db.scalar(select(User.name).where(User.key == user))
     if include_dashboard:
-        p_meta, ledger = load_portfolio_state(user, db)
-        c_meta, cash_data = load_cash_state(user, db)
+        p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+        db.close()
         dash = dashboard_payload(p_meta, ledger, c_meta, cash_data)
         _, has_nse = ledger.get_inv_hash()
         background_tasks.add_task(market.warm_quote_providers, has_nse)
@@ -626,8 +729,8 @@ def dashboard(
     user: str = Depends(session_user),
     db: DBSession = Depends(db_dep),
 ):
-    p_meta, ledger = load_portfolio_state(user, db)
-    c_meta, cash_data = load_cash_state(user, db)
+    p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+    db.close()
     payload = dashboard_payload(p_meta, ledger, c_meta, cash_data)
     _, has_nse = ledger.get_inv_hash()
     background_tasks.add_task(market.warm_quote_providers, has_nse)
@@ -644,34 +747,35 @@ def history(
 ):
     if mode not in ('investments', 'cash', 'nav'):
         raise HTTPException(400, 'Unsupported history mode')
-    p_meta, ledger = load_portfolio_state(user, db)
-    c_meta, cash_data = load_cash_state(user, db)
-    d = ledger.trades
-    cdf = cash_data.df
-    inv_hash, has_nse = ledger.get_inv_hash()
-    cash_hash = cash_data.get_cash_hash()
-    nse_tok = market.nse_revision_token() if has_nse else b''
-    cash_comp = cash_data.get_computed() if not cdf.empty else None
-    try:
-        revision = market.history_revision(
-            d, p_meta.base_currency, cash_df=cdf, mode=mode,
-            inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash, has_nse=has_nse, nse_token=nse_tok,
-        )
-        result = market.portfolio_history(
-            d, p_meta.base_currency, span,
-            revision=revision, owner=user, cash_df=cdf, mode=mode,
-            inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash,
-            has_nse=has_nse, nse_token=nse_tok, cash_computed=cash_comp,
-        )
-        if span == '1M':
-            background_tasks.add_task(
-                market.warm_history_cache,
-                d, cdf, p_meta.base_currency,
-                inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash, cash_computed=cash_comp,
+    with market.foreground_request():
+        p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+        db.close()
+        d = ledger.trades
+        cdf = cash_data.df
+        inv_hash, has_nse = ledger.get_inv_hash()
+        cash_hash = cash_data.get_cash_hash()
+        nse_tok = market.nse_revision_token() if has_nse else b''
+        cash_comp = cash_data.get_computed() if not cdf.empty else None
+        try:
+            revision = market.history_revision(
+                d, p_meta.base_currency, cash_df=cdf, mode=mode,
+                inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash, has_nse=has_nse, nse_token=nse_tok,
             )
-        return {**result, 'history_revision': revision, 'mode': mode}
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+            result = market.portfolio_history(
+                d, p_meta.base_currency, span,
+                revision=revision, owner=user, cash_df=cdf, mode=mode,
+                inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash,
+                has_nse=has_nse, nse_token=nse_tok, cash_computed=cash_comp,
+            )
+            if span == '1M':
+                background_tasks.add_task(
+                    market.warm_history_cache,
+                    d, cdf, p_meta.base_currency,
+                    inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash, cash_computed=cash_comp,
+                )
+            return {**result, 'history_revision': revision, 'mode': mode}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
 
 @app.get('/api/trades')
@@ -962,8 +1066,8 @@ def tax(
 ):
     if start > end:
         raise HTTPException(400, 'Start must precede end')
-    p_meta, ledger = load_portfolio_state(user, db)
-    c_meta, cash_data = load_cash_state(user, db)
+    p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+    db.close()
     try:
         return _combined_tax_report(p_meta, c_meta, mode, start, end, ledger=ledger, cash_data=cash_data)
     except ValueError as e:
@@ -972,8 +1076,8 @@ def tax(
 
 @app.get('/api/export/tax')
 def tax_export(start: date, end: date, mode: str = 'base', user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
-    p_meta, ledger = load_portfolio_state(user, db)
-    c_meta, cash_data = load_cash_state(user, db)
+    p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+    db.close()
     report = _combined_tax_report(p_meta, c_meta, mode, start, end, ledger=ledger, cash_data=cash_data)
     output = StringIO()
     fieldnames = ['asset', 'quantity_sold', 'buy_value', 'sell_value', 'realized', 'currency']
@@ -1059,6 +1163,7 @@ def settings(item: SettingsInput, request: Request, user: str = Depends(session_
 @app.post('/api/refresh')
 def refresh(
     request: Request,
+    response: Response,
     user: str = Depends(session_user),
     db: DBSession = Depends(db_dep),
     include_dashboard: bool = False,
@@ -1070,64 +1175,86 @@ def refresh(
     _check_origin(request)
     if mode not in ('investments', 'cash', 'nav'):
         mode = 'investments'
-    p_meta, ledger = load_portfolio_state(user, db)
-    c_meta, cash_data = load_cash_state(user, db)
-    inv_state = ledger.get_summary_state()
-    tickers = inv_state.open_tickers
-    ccys = _open_currencies(inv_state, cash_data.get_summary_state()) if include_dashboard else []
-    fx_future = (
-        market._coord_pool.submit(market.spot_rates, ccys, p_meta.base_currency, True)
-        if (include_dashboard and ccys) else None
+    t0 = time.perf_counter()
+    with market.foreground_request():
+        p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+        db.close()
+        t_db = time.perf_counter()
+        inv_state = ledger.get_summary_state()
+        tickers = inv_state.open_tickers
+        ccys = _open_currencies(inv_state, cash_data.get_summary_state()) if include_dashboard else []
+        fx_future = (
+            market._coord_pool.submit(market.spot_rates, ccys, p_meta.base_currency, True)
+            if (include_dashboard and ccys) else None
+        )
+        quotes, errors = market.get_latest_prices(list(tickers)) if tickers else ({}, {})
+        t_quotes = time.perf_counter()
+        reply = {
+            'updated': len(quotes),
+            'requested': len(tickers),
+            'errors': errors,
+            'quotes': {t: {'source': q['source'], 'as_of': q['as_of']} for t, q in quotes.items()},
+        }
+        active_ledger = ledger
+        active_meta = p_meta
+        if quotes:
+            trades = ledger.trades
+            fresh = trades.ticker.map({t: q['price'] for t, q in quotes.items()})
+            changed = fresh.notna() & fresh.ne(trades.last_price_trade_ccy)
+            if changed.any():
+                trades = trades.copy()
+                trades['last_price_trade_ccy'] = trades.last_price_trade_ccy.astype(float).where(~changed, fresh)
+                new_csv = engine.to_csv(trades)
+                now_utc = datetime.now(timezone.utc)
+                with Session() as write_db:
+                    saved = write_db.execute(
+                        update(Portfolio)
+                        .where(Portfolio.user_key == user, Portfolio.version == p_meta.version)
+                        .values(csv_text=new_csv, version=Portfolio.version + 1, updated_at=now_utc)
+                        .execution_options(synchronize_session=False)
+                    )
+                    write_db.commit()
+                if saved.rowcount != 1:
+                    raise HTTPException(409, 'Portfolio changed during refresh. Refresh again for current prices.')
+                new_version = p_meta.version + 1
+                active_meta = PortfolioMeta(user, p_meta.base_currency, new_version, now_utc)
+                inv_hash, has_nse = ledger.get_inv_hash()
+                updated_state = engine.refresh_summary_state_prices(inv_state, trades)
+                active_ledger = Ledger(
+                    trades=trades,
+                    tickers=tickers,
+                    summary_state=updated_state,
+                    inv_hash_bytes=inv_hash,
+                    has_nse=has_nse,
+                )
+                _store_ledger(user, new_csv, active_ledger, version=new_version, updated_at=now_utc)
+        t_save = time.perf_counter()
+        preloaded_fx = fx_future.result() if fx_future is not None else None
+        t_fx = time.perf_counter()
+        if include_dashboard:
+            dash = dashboard_payload(active_meta, active_ledger, c_meta, cash_data, preloaded_fx=preloaded_fx)
+            reply['dashboard'] = dash
+            if include_history:
+                rev = dash['history_revisions'].get(mode, dash['history_revision'])
+                if known_history_revision and known_history_revision == rev:
+                    reply['history_unchanged'] = True
+                else:
+                    cached_hist = market.peek_cached_history(span, revision=rev, owner=user, mode=mode)
+                    if cached_hist is not None:
+                        reply['history'] = {**cached_hist, 'history_revision': rev, 'mode': mode}
+        t_end = time.perf_counter()
+    db_ms = (t_db - t0) * 1000
+    quotes_ms = (t_quotes - t_db) * 1000
+    save_ms = (t_save - t_quotes) * 1000
+    fx_wait_ms = (t_fx - t_save) * 1000
+    dash_ms = (t_end - t_fx) * 1000
+    total_ms = (t_end - t0) * 1000
+    response.headers['Server-Timing'] = (
+        f'db;dur={db_ms:.1f}, quotes;dur={quotes_ms:.1f}, save;dur={save_ms:.1f}, '
+        f'fx_wait;dur={fx_wait_ms:.1f}, dash;dur={dash_ms:.1f}, total;dur={total_ms:.1f}'
     )
-    quotes, errors = market.get_latest_prices(list(tickers)) if tickers else ({}, {})
-    reply = {
-        'updated': len(quotes),
-        'requested': len(tickers),
-        'errors': errors,
-        'quotes': {t: {'source': q['source'], 'as_of': q['as_of']} for t, q in quotes.items()},
-    }
-    active_ledger = ledger
-    active_meta = p_meta
-    if quotes:
-        trades = ledger.trades
-        fresh = trades.ticker.map({t: q['price'] for t, q in quotes.items()})
-        changed = fresh.notna() & fresh.ne(trades.last_price_trade_ccy)
-        if changed.any():
-            trades = trades.copy()
-            trades['last_price_trade_ccy'] = trades.last_price_trade_ccy.astype(float).where(~changed, fresh)
-            new_csv = engine.to_csv(trades)
-            now_utc = datetime.now(timezone.utc)
-            saved = db.execute(
-                update(Portfolio)
-                .where(Portfolio.user_key == user, Portfolio.version == p_meta.version)
-                .values(csv_text=new_csv, version=Portfolio.version + 1, updated_at=now_utc)
-                .execution_options(synchronize_session=False)
-            )
-            db.commit()
-            if saved.rowcount != 1:
-                raise HTTPException(409, 'Portfolio changed during refresh. Refresh again for current prices.')
-            new_version = p_meta.version + 1
-            active_meta = PortfolioMeta(user, p_meta.base_currency, new_version, now_utc)
-            inv_hash, has_nse = ledger.get_inv_hash()
-            updated_state = engine.refresh_summary_state_prices(inv_state, trades)
-            active_ledger = Ledger(
-                trades=trades,
-                tickers=tickers,
-                summary_state=updated_state,
-                inv_hash_bytes=inv_hash,
-                has_nse=has_nse,
-            )
-            _store_ledger(user, new_csv, active_ledger, version=new_version, updated_at=now_utc)
-    preloaded_fx = fx_future.result() if fx_future is not None else None
-    if include_dashboard:
-        dash = dashboard_payload(active_meta, active_ledger, c_meta, cash_data, preloaded_fx=preloaded_fx)
-        reply['dashboard'] = dash
-        if include_history:
-            rev = dash['history_revisions'].get(mode, dash['history_revision'])
-            if known_history_revision and known_history_revision == rev:
-                reply['history_unchanged'] = True
-            else:
-                cached_hist = market.peek_cached_history(span, revision=rev, owner=user, mode=mode)
-                if cached_hist is not None:
-                    reply['history'] = {**cached_hist, 'history_revision': rev, 'mode': mode}
+    _LOG.info(
+        'api.refresh total=%.2fs db=%.0fms quotes=%.0fms save=%.0fms fx_wait=%.0fms dash=%.0fms updated=%d/%d',
+        total_ms / 1000.0, db_ms, quotes_ms, save_ms, fx_wait_ms, dash_ms, len(quotes), len(tickers),
+    )
     return reply
