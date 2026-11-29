@@ -10,7 +10,7 @@ const state = {
   historyRange:'1M', view:'home', homeSort:'value', sideFilter:'ALL', cashFilter:'ALL',
   tradeSide:'BUY', cashTxnType:'Credit', authMode:'login',
   hidden:localStorage.getItem('track-private')==='true',
-  chart:null, chartPoints:[], chartTimestamps:[], chartScrubIndex:null,
+  chart:null, chartPoints:[], chartTimestamps:[], chartScrubIndex:null, chartPrev:null,
   capitalChart:null, capitalFocus:null,
   cashDonutChart:null, navDonutChart:null,
   theme:localStorage.getItem('track-theme')==='light'?'light':'dark',
@@ -1492,6 +1492,91 @@ function bindChartScrub(){
   });
 }
 
+function resampleChartData(prevData, targetLen){
+  const n = prevData.length;
+  if(n === targetLen || n < 2 || targetLen < 2) return prevData;
+  if(n < targetLen){
+    // Exact vertex-preserving subdivision along existing polyline segments so
+    // frame 0 is geometrically identical and every vertex maps 1-to-1 on morph.
+    const segs = n - 1, extra = targetLen - n;
+    const out = new Array(targetLen);
+    let w = 0;
+    for(let k = 0; k < segs; k++){
+      const p0 = prevData[k], p1 = prevData[k + 1];
+      out[w++] = p0;
+      const segExtra = Math.floor(((k + 1) * extra) / segs) - Math.floor((k * extra) / segs);
+      for(let j = 1; j <= segExtra; j++){
+        const t = j / (segExtra + 1);
+        out[w++] = [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+      }
+    }
+    out[w] = prevData[n - 1];
+    return out;
+  }
+  // Full-width resampling when shrinking point count, pinning exact y-extrema
+  // so yAxis scale bounds stay unchanged on frame 0 of the transition.
+  let minIdx = 0, maxIdx = 0;
+  for(let i = 1; i < n; i++){
+    if(prevData[i][1] < prevData[minIdx][1]) minIdx = i;
+    if(prevData[i][1] > prevData[maxIdx][1]) maxIdx = i;
+  }
+  const out = new Array(targetLen);
+  const scale = (n - 1) / (targetLen - 1);
+  for(let i = 0; i < targetLen; i++){
+    const pos = i * scale;
+    const lo = Math.floor(pos);
+    const hi = Math.min(n - 1, lo + 1);
+    const t = pos - lo;
+    const p0 = prevData[lo], p1 = prevData[hi];
+    out[i] = [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+  }
+  const pinSlot = (origIdx) => Math.max(1, Math.min(targetLen - 2, Math.round(origIdx / scale)));
+  const pins = [minIdx, maxIdx]
+    .filter((v, i, a) => v > 0 && v < n - 1 && a.indexOf(v) === i)
+    .sort((a, b) => a - b);
+  if(pins.length === 1){
+    const s = pinSlot(pins[0]);
+    if(s > 0 && s < targetLen - 1 && prevData[pins[0]][0] > out[s - 1][0] && prevData[pins[0]][0] < out[s + 1][0]){
+      out[s] = prevData[pins[0]];
+    }
+  } else if(pins.length === 2){
+    let s0 = pinSlot(pins[0]), s1 = pinSlot(pins[1]);
+    if(s0 === s1){
+      if(s1 < targetLen - 2) s1++;
+      else if(s0 > 1) s0--;
+    }
+    if(s0 > 0 && s1 > s0 && s1 < targetLen - 1){
+      const p0 = prevData[pins[0]], p1 = prevData[pins[1]];
+      if(p0[0] > out[s0 - 1][0] && p0[0] < p1[0] && p1[0] < out[s1 + 1][0]){
+        out[s0] = p0;
+        out[s1] = p1;
+      }
+    }
+  }
+  return out;
+}
+
+function buildHistoryChartOption({data, color, gradTop, gradBot, markLine, dark, animate}){
+  const animOpts = animate
+    ? {animation:true, animationDuration:280}
+    : {animation:true, animationDuration:0, animationDurationUpdate:0};
+  return {
+    ...animOpts,
+    grid:{left:4,right:5,top:8,bottom:10,containLabel:false},
+    xAxis:{type:'time',boundaryGap:false,axisLine:{show:false},axisTick:{show:false},axisLabel:{show:false},splitLine:{show:false},min:data[0][0],max:data[data.length-1][0]},
+    yAxis:{type:'value',scale:true,axisLabel:{show:false},axisLine:{show:false},axisTick:{show:false},splitLine:{show:false}},
+    tooltip:{
+      show:true, showContent:false, trigger:'axis', triggerOn:'none',
+      axisPointer:{type:'line',snap:true,lineStyle:{color:dark?'rgba(255,255,255,.24)':'rgba(38,32,22,.24)',width:1.2,type:'dashed'}}
+    },
+    series:[{type:'line',...animOpts,data,symbol:'circle',symbolSize:7,showSymbol:false,smooth:false,
+      itemStyle:{color,borderColor:dark?'#12151b':'#f8f5ef',borderWidth:2},
+      emphasis:{scale:true},
+      lineStyle:{color,width:2.4},markLine,
+      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:gradTop},{offset:1,color:gradBot}])}}]
+  };
+}
+
 function renderChart(series){
   endChartScrub();
   renderDevelopmentHeadline(series, null);
@@ -1501,6 +1586,7 @@ function renderChart(series){
   state.chartPoints=points;
   state.chartTimestamps=points.map(p=>Date.parse(p.date));
   if(!points.length){
+    state.chartPrev=null;
     if(state.chart){state.chart.clear();}
     const emptyText = state.dashboardMode==='cash'
       ? 'Cash development will appear here after you add cash transactions.'
@@ -1508,7 +1594,7 @@ function renderChart(series){
     target.innerHTML=`<div class="empty" style="margin:30px 10px">${html(emptyText)}</div>`;
     return;
   }
-  if(state.chart && !target.querySelector('canvas')){state.chart.dispose();state.chart=null;target.innerHTML='';}
+  if(state.chart && !target.querySelector('canvas')){state.chart.dispose();state.chart=null;state.chartPrev=null;target.innerHTML='';}
   const data=points.map((p,i)=>[state.chartTimestamps[i],p.value]);
   const dark = state.theme === 'dark';
   const latestVal = dev ? dev.value : data[data.length-1][1];
@@ -1519,7 +1605,8 @@ function renderChart(series){
     const path=ys.map((y,i)=>`${i?'L':'M'} ${(i/(ys.length-1||1)*width).toFixed(1)} ${(height-pad-(y-min)/(max-min||1)*(height-2*pad)).toFixed(1)}`).join(' ');
     target.innerHTML=`<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:100%" preserveAspectRatio="none" role="img"><path d="${path}" fill="none" stroke="${color}" stroke-width="2.6" vector-effect="non-scaling-stroke"/></svg>`;return;
   }
-  if(!state.chart){target.innerHTML='';state.chart=echarts.init(target);}
+  const isUpdate = !!state.chart;
+  if(!state.chart){target.innerHTML='';state.chart=echarts.init(target);state.chartPrev=null;}
   const gradTop = rising
     ? (dark ? 'rgba(88,227,251,.22)' : 'rgba(27,127,179,.18)')
     : (dark ? 'rgba(242,123,137,.20)' : 'rgba(201,64,82,.15)');
@@ -1533,19 +1620,14 @@ function renderChart(series){
     lineStyle:{color:dark?'rgba(255,255,255,.14)':'rgba(38,32,22,.16)',type:'dashed',width:1},
     data:[{yAxis:0}]
   } : undefined;
-  state.chart.setOption({animationDuration:280,grid:{left:4,right:5,top:8,bottom:10,containLabel:false},
-    xAxis:{type:'time',boundaryGap:false,axisLine:{show:false},axisTick:{show:false},axisLabel:{show:false},splitLine:{show:false},min:data[0][0],max:data[data.length-1][0]},
-    yAxis:{type:'value',scale:true,axisLabel:{show:false},axisLine:{show:false},axisTick:{show:false},splitLine:{show:false}},
-    tooltip:{
-      show:true, showContent:false, trigger:'axis', triggerOn:'none',
-      axisPointer:{type:'line',snap:true,lineStyle:{color:dark?'rgba(255,255,255,.24)':'rgba(38,32,22,.24)',width:1.2,type:'dashed'}}
-    },
-    series:[{type:'line',data,symbol:'circle',symbolSize:7,showSymbol:false,smooth:false,
-      itemStyle:{color,borderColor:dark?'#12151b':'#f8f5ef',borderWidth:2},
-      emphasis:{scale:true},
-      lineStyle:{color,width:2.4},markLine,
-      areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:gradTop},{offset:1,color:gradBot}])}}]
-  },true);
+  const prev = state.chartPrev;
+  if(isUpdate && prev && prev.data.length >= 2 && data.length >= 2 && prev.data.length !== data.length){
+    const seeded = resampleChartData(prev.data, data.length);
+    state.chart.setOption(buildHistoryChartOption({...prev, data: seeded, animate: false}), true);
+  }
+  const nextChartState = {data, color, gradTop, gradBot, markLine, dark};
+  state.chart.setOption(buildHistoryChartOption({...nextChartState, animate: true}), true);
+  state.chartPrev = nextChartState;
   state.chart.resize();
 }
 
@@ -1669,7 +1751,7 @@ async function refreshPortfolio(){
     if((result.requested??0)===0){
       toast('FX rates & balances refreshed');
     } else {
-      toast(`Updated ${result.updated}/${result.requested??0} latest prices${failures.length?`; unavailable: ${failures.join(', ')}`:''}`,!!failures.length);
+      toast(`Portfolio updated${failures.length?`; unavailable: ${failures.join(', ')}`:''}`,!!failures.length);
     }
   }catch(e){toast(e.message,true);}
   finally{
