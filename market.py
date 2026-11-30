@@ -48,6 +48,7 @@ _NSE_OFFICIAL_CLOSE = os.getenv('NSE_OFFICIAL_CLOSE', '1').strip().lower() not i
 _NSE_EOD_COOLDOWN = max(120, int(os.getenv('NSE_EOD_COOLDOWN_SECONDS', '3600')))
 _NSE_EOD_RACE_BUDGET = max(0.3, min(4.0, float(os.getenv('NSE_EOD_WAIT_SECONDS', '0.9'))))
 _QUOTE_TTL = max(0, int(os.getenv('QUOTE_CACHE_SECONDS', '30')))
+_SPOT_FX_TTL = max(0, int(os.getenv('SPOT_FX_CACHE_SECONDS', '300')))
 _LOCAL_ROW_TTL = 21600.0  # 6h RAM cache; provider freshness is enforced by entry.fetched vs refresh_hours.
 _NSE_COOLDOWN = max(60, int(os.getenv('NSE_COOLDOWN_SECONDS', '1800')))
 _MAX_WORKERS = max(8, min(24, int(os.getenv('MARKET_FETCH_WORKERS', '20'))))
@@ -68,6 +69,7 @@ _DAY_NS = 86_400_000_000_000
 _cache_lock = threading.RLock()
 _local_rows: OrderedDict[str, tuple[float, _CacheRecord | None]] = OrderedDict()
 _quote_rows: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_spot_fx_rows: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
 _chart_rows: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 _fifo_bundle_cache: OrderedDict[str, object] = OrderedDict()
 _cash_bundle_cache: OrderedDict[str, object] = OrderedDict()
@@ -899,20 +901,16 @@ def _fetch_yahoo_latest(ticker: str) -> dict:
     return {'price': price, 'source': 'Yahoo Finance intraday' + (' (not NSE official close)' if ticker.upper().endswith('.NS') else ''), 'as_of': as_of}
 
 
-def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
-    """Latest traded quotes, preserving original (quotes, errors) API.
-
-    Fast path:
-    1. Serve RAM-cached quotes and cached NSE official EOD closes immediately.
-    2. Start uncached NSE EOD download in parallel (never blocking Yahoo!).
-    3. Fetch all remaining tickers in ONE Yahoo v7 batch HTTP call (when crumb is
-       available), falling back to 20-way parallel Yahoo v8 chart calls only for
-       any symbols not returned by the batch call.
-    4. If NSE EOD finishes within the tight race budget, overlay official NSE closes
-       on .NS symbols; otherwise return Yahoo's .NS quotes without stalling.
-    """
+def _get_latest_prices_impl(
+    tickers: list[str],
+    extra_batch_symbols: list[str] | None = None,
+) -> tuple[dict, dict, dict]:
+    """Fetch latest stock quotes, optionally piggybacking extra Yahoo symbols (e.g. FX pairs)
+    into the same single /v7/finance/quote batch HTTP request."""
     names = list(dict.fromkeys(t.strip() for t in tickers if t and t.strip()))
-    quotes, errors, missing = {}, {}, []
+    extra_syms = list(dict.fromkeys(s.strip() for s in (extra_batch_symbols or []) if s and s.strip()))
+    extra_set = set(extra_syms)
+    quotes, errors, missing, extra_hits = {}, {}, [], {}
     mode = 'live' if _nse_trading_window() else 'eod'
     now = time.monotonic()
     with _cache_lock:
@@ -934,7 +932,7 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
                 causes.append(f'{method.__name__} ({type(exc).__name__})')
         raise ValueError(' and '.join(causes) + ' unavailable')
 
-    if missing:
+    if missing or extra_syms:
         begin = time.perf_counter()
         indian = [ticker for ticker in missing if ticker.upper().endswith('.NS')]
         check_close = bool(indian) and _NSE_OFFICIAL_CLOSE and mode == 'eod'
@@ -956,9 +954,21 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
                 report = _submit_io(('nse-report', datetime.now(_IST).date()), _load_latest_nse_eod, pool=_quote_pool)
 
         to_fetch = [t for t in missing if t not in quotes]
+        batch_request: list[str] = []
         if to_fetch and not _PREFER_NSE:
-            batch_hits = _fetch_yahoo_batch(to_fetch)
-            quotes.update(batch_hits)
+            batch_request.extend(to_fetch)
+        if extra_syms:
+            for sym in extra_syms:
+                if sym not in batch_request:
+                    batch_request.append(sym)
+        if batch_request:
+            batch_hits = _fetch_yahoo_batch(batch_request)
+            stock_set = set(to_fetch)
+            for sym, val in batch_hits.items():
+                if sym in stock_set:
+                    quotes[sym] = val
+                if sym in extra_set:
+                    extra_hits[sym] = val
             to_fetch = [t for t in to_fetch if t not in quotes]
 
         if to_fetch:
@@ -982,7 +992,7 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
                 for ticker in official:
                     errors.pop(ticker, None)
 
-        if _QUOTE_TTL:
+        if _QUOTE_TTL and missing:
             with _cache_lock:
                 expires = time.monotonic() + _QUOTE_TTL
                 for ticker in missing:
@@ -992,9 +1002,31 @@ def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
                         _quote_rows.move_to_end(key)
                 while len(_quote_rows) > 250:
                     _quote_rows.popitem(last=False)
-        _LOG.info('market.quote_refresh seconds=%.2f requested=%d errors=%d cache_hits=%d',
-                  time.perf_counter()-begin, len(names), len(errors), len(names)-len(missing))
+        if missing:
+            _LOG.info('market.quote_refresh seconds=%.2f requested=%d errors=%d cache_hits=%d',
+                      time.perf_counter()-begin, len(names), len(errors), len(names)-len(missing))
+    return quotes, errors, extra_hits
+
+
+def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
+    """Latest traded quotes, preserving original (quotes, errors) API."""
+    quotes, errors, _ = _get_latest_prices_impl(tickers)
     return quotes, errors
+
+
+def get_refresh_quotes_and_fx(
+    tickers: list[str],
+    currencies: list[str],
+    base: str,
+) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
+    """Fetch latest stock quotes + live intraday spot FX in a single shared Yahoo v7 batch call."""
+    fx_syms = _fx_candidate_symbols(currencies, base) if currencies else []
+    quotes, errors, fx_quotes = _get_latest_prices_impl(tickers, extra_batch_symbols=fx_syms)
+    fx_result = (
+        spot_rates(currencies, base, force=True, preloaded_quotes=fx_quotes)
+        if currencies else None
+    )
+    return quotes, errors, fx_result
 
 
 def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
@@ -1246,21 +1278,207 @@ def get_fx_series(currencies: list[str], base: str, start: date, end: date,
     return output, errors
 
 
-def spot_rates(currencies: list[str], base: str, force: bool = False) -> tuple[dict[str, float], list[str]]:
-    today = date.today()
-    today_iso = today.isoformat()
-    records, _ = _get_fx_records(
-        currencies, base, today - timedelta(days=8), today,
-        force=force, async_write=True, timeout=(1.0, 2.2),
-    )
-    rates, warnings = {}, []
-    for ccy in currencies:
-        if ccy == base:
-            rates[ccy] = 1.0
+_USD_QUOTE_MAJORS = frozenset({'EUR', 'GBP', 'AUD', 'NZD'})
+
+
+def _norm_fx_ccy(ccy: str) -> tuple[str, float]:
+    code = (ccy or '').strip().upper()
+    return ('GBP', 0.01) if code == 'GBX' else (code, 1.0)
+
+
+def _fx_candidate_symbols(currencies: list[str], base: str) -> list[str]:
+    """Build Yahoo Finance `=X` FX symbols covering direct, USD-cross, and inverse legs."""
+    dest, _ = _norm_fx_ccy(base)
+    if not dest:
+        return []
+    syms: list[str] = []
+    need_dest_usd = False
+    for ccy in dict.fromkeys(currencies):
+        src, _ = _norm_fx_ccy(ccy)
+        if not src or src == dest:
+            continue
+        syms.append(f'{src}{dest}=X')
+        syms.append(f'{dest}{src}=X')
+        if src != 'USD' and dest != 'USD':
+            need_dest_usd = True
+            if src in _USD_QUOTE_MAJORS:
+                syms.append(f'{src}USD=X')
+                syms.append(f'USD{src}=X')
+            else:
+                syms.append(f'USD{src}=X')
+                syms.append(f'{src}USD=X')
+    if need_dest_usd:
+        if dest in _USD_QUOTE_MAJORS:
+            syms.append(f'{dest}USD=X')
+            syms.append(f'USD{dest}=X')
         else:
+            syms.append(f'USD{dest}=X')
+            syms.append(f'{dest}USD=X')
+    return list(dict.fromkeys(syms))
+
+
+def _usd_rate_to_ccy(code: str, quotes: dict[str, dict]) -> float | None:
+    """Return units of `code` per 1 USD, preferring standard interbank quote direction."""
+    if code == 'USD':
+        return 1.0
+    if code in _USD_QUOTE_MAJORS:
+        q_maj = quotes.get(f'{code}USD=X')
+        if q_maj and q_maj.get('price'):
+            return 1.0 / float(q_maj['price'])
+        q_dir = quotes.get(f'USD{code}=X')
+        if q_dir and q_dir.get('price'):
+            return float(q_dir['price'])
+        return None
+    q_dir = quotes.get(f'USD{code}=X')
+    if q_dir and q_dir.get('price'):
+        return float(q_dir['price'])
+    q_maj = quotes.get(f'{code}USD=X')
+    if q_maj and q_maj.get('price'):
+        return 1.0 / float(q_maj['price'])
+    return None
+
+
+def _resolve_yahoo_fx_rates(
+    currencies: list[str],
+    base: str,
+    quotes: dict[str, dict],
+) -> dict[str, float]:
+    """Resolve `ccy -> base` spot rates preferring: 1) direct pair, 2) USD cross, 3) inverse pair."""
+    dest, dest_factor = _norm_fx_ccy(base)
+    out: dict[str, float] = {}
+    if not dest or not quotes:
+        return out
+    dest_per_usd = _usd_rate_to_ccy(dest, quotes) if dest != 'USD' else 1.0
+    for ccy in currencies:
+        src, src_factor = _norm_fx_ccy(ccy)
+        if not src:
+            continue
+        scale = src_factor / dest_factor
+        if src == dest:
+            out[ccy] = scale
+            continue
+        rate: float | None = None
+        direct = quotes.get(f'{src}{dest}=X')
+        if direct and direct.get('price'):
+            rate = float(direct['price']) * scale
+        elif src != 'USD' and dest != 'USD' and dest_per_usd:
+            src_per_usd = _usd_rate_to_ccy(src, quotes)
+            if src_per_usd:
+                rate = (dest_per_usd / src_per_usd) * scale
+        if rate is None:
+            inv = quotes.get(f'{dest}{src}=X')
+            if inv and inv.get('price'):
+                rate = (1.0 / float(inv['price'])) * scale
+        if rate is not None and math.isfinite(rate) and rate > 0:
+            out[ccy] = round(rate, 8)
+    return out
+
+
+def _fetch_live_fx_rates(
+    currencies: list[str],
+    base: str,
+    preloaded_quotes: dict[str, dict] | None = None,
+) -> dict[str, float]:
+    """Fetch live intraday spot FX from Yahoo Finance (1 v7 batch call, with v8 chart fallback)."""
+    if not currencies:
+        return {}
+    if preloaded_quotes is not None:
+        resolved = _resolve_yahoo_fx_rates(currencies, base, preloaded_quotes)
+        missing = [c for c in currencies if c not in resolved]
+        if not missing:
+            return resolved
+        # If preloaded v7 quotes were empty (e.g. crumb unavailable), try minimal v8 chart legs below.
+        quotes = dict(preloaded_quotes)
+    else:
+        syms = _fx_candidate_symbols(currencies, base)
+        quotes = _fetch_yahoo_batch(syms) if syms else {}
+        resolved = _resolve_yahoo_fx_rates(currencies, base, quotes)
+        missing = [c for c in currencies if c not in resolved]
+        if not missing:
+            return resolved
+
+    # Minimal Yahoo v8 chart fallback ONLY if v7 batch didn't return quotes (e.g., crumb cooldown).
+    if not quotes and missing:
+        dest, _ = _norm_fx_ccy(base)
+        fallback_syms: list[str] = []
+        need_dest_usd = False
+        for ccy in missing:
+            src, _ = _norm_fx_ccy(ccy)
+            if not src or src == dest:
+                continue
+            if src != 'USD' and dest != 'USD':
+                need_dest_usd = True
+                fallback_syms.append(f'{src}USD=X' if src in _USD_QUOTE_MAJORS else f'USD{src}=X')
+            else:
+                fallback_syms.append(f'{src}{dest}=X' if (src == 'USD' or src in _USD_QUOTE_MAJORS) else f'{dest}{src}=X')
+        if need_dest_usd and dest != 'USD':
+            fallback_syms.append(f'{dest}USD=X' if dest in _USD_QUOTE_MAJORS else f'USD{dest}=X')
+        fallback_syms = list(dict.fromkeys(fallback_syms))
+        if fallback_syms:
+            futs = {_submit_io(('fx-live', s), _fetch_yahoo_latest, s, pool=_fx_pool): s for s in fallback_syms}
+            for fut in as_completed(futs):
+                sym = futs[fut]
+                try:
+                    quotes[sym] = fut.result()
+                except Exception:
+                    pass
+            resolved.update(_resolve_yahoo_fx_rates(missing, base, quotes))
+    return resolved
+
+
+def spot_rates(
+    currencies: list[str],
+    base: str,
+    force: bool = False,
+    *,
+    preloaded_quotes: dict[str, dict] | None = None,
+) -> tuple[dict[str, float], list[str]]:
+    """Return latest spot FX rates (`ccy -> base`) using live intraday Yahoo FX with Frankfurter/ECB fallback."""
+    dest, dest_factor = _norm_fx_ccy(base)
+    base_u = (base or '').strip().upper()
+    rates: dict[str, float] = {}
+    warnings: list[str] = []
+    need_live: list[str] = []
+    now = time.monotonic()
+
+    with _cache_lock:
+        for ccy in dict.fromkeys(currencies):
+            src, src_factor = _norm_fx_ccy(ccy)
+            if ccy == base or (src and src == dest):
+                rates[ccy] = src_factor / dest_factor if src else 1.0
+                continue
+            if not force and preloaded_quotes is None and _SPOT_FX_TTL:
+                hit = _spot_fx_rows.get((ccy.upper(), base_u))
+                if hit and hit[0] > now:
+                    rates[ccy] = hit[1]
+                    continue
+            need_live.append(ccy)
+
+    if need_live:
+        live = _fetch_live_fx_rates(need_live, base, preloaded_quotes=preloaded_quotes)
+        if live:
+            rates.update(live)
+            if _SPOT_FX_TTL:
+                with _cache_lock:
+                    expires = time.monotonic() + _SPOT_FX_TTL
+                    for ccy, val in live.items():
+                        k = (ccy.upper(), base_u)
+                        _spot_fx_rows[k] = (expires, val)
+                        _spot_fx_rows.move_to_end(k)
+                    while len(_spot_fx_rows) > 128:
+                        _spot_fx_rows.popitem(last=False)
+
+    still_missing = [c for c in dict.fromkeys(currencies) if c not in rates]
+    if still_missing:
+        today = date.today()
+        today_iso = today.isoformat()
+        records, _ = _get_fx_records(
+            still_missing, base, today - timedelta(days=8), today,
+            force=force, async_write=True, timeout=(1.0, 2.2),
+        )
+        for ccy in still_missing:
             rec = records.get(ccy)
             if rec and rec.values:
-                # Fast path using pre-sorted ordinal array if available, else single max scan.
                 if rec._ord_cache is not None:
                     ords, vals = rec._ord_cache
                     idx_r = int(np.searchsorted(ords, today.toordinal(), side='right')) - 1

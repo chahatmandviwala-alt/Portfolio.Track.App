@@ -1183,11 +1183,10 @@ def refresh(
         inv_state = ledger.get_summary_state()
         tickers = inv_state.open_tickers
         ccys = _open_currencies(inv_state, cash_data.get_summary_state()) if include_dashboard else []
-        fx_future = (
-            market._coord_pool.submit(market.spot_rates, ccys, p_meta.base_currency, True)
-            if (include_dashboard and ccys) else None
+        quotes, errors, preloaded_fx = (
+            market.get_refresh_quotes_and_fx(list(tickers), ccys, p_meta.base_currency)
+            if (tickers or ccys) else ({}, {}, None)
         )
-        quotes, errors = market.get_latest_prices(list(tickers)) if tickers else ({}, {})
         t_quotes = time.perf_counter()
         reply = {
             'updated': len(quotes),
@@ -1229,8 +1228,7 @@ def refresh(
                 )
                 _store_ledger(user, new_csv, active_ledger, version=new_version, updated_at=now_utc)
         t_save = time.perf_counter()
-        preloaded_fx = fx_future.result() if fx_future is not None else None
-        t_fx = time.perf_counter()
+        t_fx = t_save
         if include_dashboard:
             dash = dashboard_payload(active_meta, active_ledger, c_meta, cash_data, preloaded_fx=preloaded_fx)
             reply['dashboard'] = dash
