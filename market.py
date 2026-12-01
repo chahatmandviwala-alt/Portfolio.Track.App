@@ -34,7 +34,7 @@ from datetime import date, datetime, timedelta, timezone, time as daytime
 import numpy as np
 import pandas as pd
 import requests
-from sqlalchemy import select
+from sqlalchemy import select, text
 import portfolio
 import cash as cash_engine
 from storage import MarketCache, Session, engine
@@ -51,7 +51,7 @@ _QUOTE_TTL = max(0, int(os.getenv('QUOTE_CACHE_SECONDS', '30')))
 _SPOT_FX_TTL = max(0, int(os.getenv('SPOT_FX_CACHE_SECONDS', '300')))
 _LOCAL_ROW_TTL = 21600.0  # 6h RAM cache; provider freshness is enforced by entry.fetched vs refresh_hours.
 _NSE_COOLDOWN = max(60, int(os.getenv('NSE_COOLDOWN_SECONDS', '1800')))
-_MAX_WORKERS = max(8, min(24, int(os.getenv('MARKET_FETCH_WORKERS', '20'))))
+_MAX_WORKERS = max(8, min(24, int(os.getenv('MARKET_FETCH_WORKERS', '12'))))
 # Yahoo-first is much faster when NSE blocks cloud IPs. Set PRICE_SOURCE_PRIORITY=nse
 # to restore NSE-first behavior (at the expense of slower cloud refreshes).
 _PREFER_NSE = os.getenv('PRICE_SOURCE_PRIORITY', 'yahoo').strip().lower() == 'nse'
@@ -80,6 +80,7 @@ _nse_eod_missing_dates: dict[str, float] = {}
 _yahoo_crumb_lock = threading.Lock()
 _yahoo_crumb_state: tuple[float, str, dict] | None = None
 _yahoo_crumb_block_until = 0.0
+_v7_block_until = 0.0
 _prefer_query1_until = 0.0
 _http_local = threading.local()
 # Foreground priority gate so background warm-ups yield to interactive refreshes/charts on low-vCPU hosts.
@@ -89,9 +90,9 @@ _fg_last_done = 0.0
 # Separate pools so live quotes and FX never queue behind bulk Yahoo chart fetches or warm-ups.
 _io_pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix='market-io')
 _fx_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='market-fx')
-_quote_pool = ThreadPoolExecutor(max_workers=min(16, _MAX_WORKERS), thread_name_prefix='market-quote')
+_quote_pool = ThreadPoolExecutor(max_workers=min(12, _MAX_WORKERS), thread_name_prefix='market-quote')
 _bg_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='market-bg')
-_bg_io_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='market-bg-io')
+_bg_io_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='market-bg-io')
 _warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='market-warm')
 _coord_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='market-coord')
 _pending_io: dict[tuple, Future] = {}
@@ -262,6 +263,7 @@ def _write_cached_async(rows: dict[str, _CacheRecord]) -> None:
 
     def _persist():
         try:
+            _wait_for_foreground_idle(initial_delay=0.0, settle=0.4, max_wait=15.0)
             latest = {}
             with _cache_lock:
                 for k, item in snapshot.items():
@@ -437,6 +439,7 @@ def _get_yahoo_crumb(min_remaining: float = 0.0) -> tuple[str, dict] | None:
         if now < _yahoo_crumb_block_until:
             return (_yahoo_crumb_state[1], _yahoo_crumb_state[2]) if (_yahoo_crumb_state and _yahoo_crumb_state[0] > now) else None
         hard_block = False
+        rate_limited = False
         try:
             # Grab the A3 cookie on a clean ephemeral session, then call getcrumb via _http()
             # so this thread keeps a warmed TLS socket ready for /v7/finance/quote.
@@ -465,10 +468,12 @@ def _get_yahoo_crumb(min_remaining: float = 0.0) -> tuple[str, dict] | None:
                     hard_block = True
                     break
                 if resp.status_code == 429:
+                    rate_limited = True
                     break
         except requests.RequestException:
             pass
-        _yahoo_crumb_block_until = time.monotonic() + (600.0 if hard_block else 15.0)
+        cooldown = 600.0 if hard_block else (180.0 if rate_limited else 15.0)
+        _yahoo_crumb_block_until = time.monotonic() + cooldown
         return (_yahoo_crumb_state[1], _yahoo_crumb_state[2]) if (_yahoo_crumb_state and _yahoo_crumb_state[0] > now) else None
 
 
@@ -483,9 +488,10 @@ def _fetch_yahoo_batch(tickers: list[str]) -> dict[str, dict]:
     """Fetch up to ~100 quotes per single HTTP request via Yahoo v7 quote endpoint.
 
     Returns only verified positive quotes; any missed tickers seamlessly fall back
-    to the concurrent /v8/finance/chart/ path.
+    to /v8/finance/spark and /v8/finance/chart/.
     """
-    if len(tickers) < 2:
+    global _v7_block_until
+    if len(tickers) < 2 or time.monotonic() < _v7_block_until:
         return {}
     auth = _get_yahoo_crumb()
     if not auth:
@@ -498,6 +504,7 @@ def _fetch_yahoo_batch(tickers: list[str]) -> dict[str, dict]:
     chunks = [tickers[i:i + chunk_size] for i in range(0, len(tickers), chunk_size)]
 
     def fetch_chunk(batch: list[str]) -> dict[str, dict]:
+        global _v7_block_until
         out: dict[str, dict] = {}
         params = {
             'symbols': ','.join(batch),
@@ -520,6 +527,7 @@ def _fetch_yahoo_batch(tickers: list[str]) -> dict[str, dict]:
                 _invalidate_yahoo_crumb(600.0)
                 return {}
             if resp.status_code == 429:
+                _v7_block_until = time.monotonic() + 180.0
                 return {}
             if resp.status_code != 200:
                 continue
@@ -556,6 +564,84 @@ def _fetch_yahoo_batch(tickers: list[str]) -> dict[str, dict]:
         results.update(fetch_chunk(chunks[0]))
     else:
         futs = [_quote_pool.submit(fetch_chunk, c) for c in chunks]
+        for fut in as_completed(futs):
+            try:
+                results.update(fut.result())
+            except Exception:
+                pass
+    return results
+
+
+def _fetch_yahoo_spark_batch(tickers: list[str], *, pool: ThreadPoolExecutor | None = None) -> dict[str, dict]:
+    """Crumb-free batch fallback via Yahoo /v8/finance/spark (up to 20 symbols per HTTP call).
+
+    Skips mutual funds (0P...) and entries without an explicit `close` value so those
+    always fall back to /v8/finance/chart/ for exact latest NAV/price parity.
+    """
+    eligible = [t for t in tickers if t and not t.upper().startswith('0P')]
+    if len(eligible) < 2:
+        return {}
+    canonical = {t.upper(): t for t in eligible}
+    chunks = [eligible[i:i + 20] for i in range(0, len(eligible), 20)]
+
+    def fetch_chunk(batch: list[str]) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        params = {'symbols': ','.join(batch), 'range': '1d', 'interval': '1d'}
+        for host in _yahoo_hosts():
+            try:
+                resp = _http().get(
+                    f'https://{host}/v8/finance/spark',
+                    params=params,
+                    timeout=(0.85, 2.0),
+                )
+            except requests.RequestException:
+                _note_yahoo_host_fail(host)
+                continue
+            if resp.status_code == 429:
+                return {}
+            if resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                return {}
+            if not isinstance(payload, dict):
+                return {}
+            for sym_raw, item in payload.items():
+                if not isinstance(item, dict):
+                    continue
+                ticker = canonical.get(str(sym_raw).strip().upper())
+                if not ticker:
+                    continue
+                closes = item.get('close') or []
+                price = None
+                for v in reversed(closes):
+                    price = _positive_price(v)
+                    if price is not None:
+                        break
+                if price is None:
+                    continue
+                timestamps = item.get('timestamp') or []
+                as_of = ''
+                if timestamps:
+                    try:
+                        as_of = datetime.fromtimestamp(int(timestamps[-1]), timezone.utc).isoformat()
+                    except (TypeError, ValueError, OSError):
+                        as_of = ''
+                out[ticker] = {
+                    'price': price,
+                    'source': 'Yahoo Finance intraday' + (' (not NSE official close)' if ticker.upper().endswith('.NS') else ''),
+                    'as_of': as_of,
+                }
+            return out
+        return out
+
+    results: dict[str, dict] = {}
+    if len(chunks) == 1:
+        results.update(fetch_chunk(chunks[0]))
+    else:
+        target_pool = pool or _quote_pool
+        futs = [target_pool.submit(fetch_chunk, c) for c in chunks]
         for fut in as_completed(futs):
             try:
                 results.update(fut.result())
@@ -961,7 +1047,9 @@ def _get_latest_prices_impl(
             for sym in extra_syms:
                 if sym not in batch_request:
                     batch_request.append(sym)
-        if batch_request:
+        now_m = time.monotonic()
+        crumb_warm = bool(_yahoo_crumb_state and _yahoo_crumb_state[0] > now_m and now_m >= _v7_block_until)
+        if batch_request and crumb_warm:
             batch_hits = _fetch_yahoo_batch(batch_request)
             stock_set = set(to_fetch)
             for sym, val in batch_hits.items():
@@ -970,6 +1058,38 @@ def _get_latest_prices_impl(
                 if sym in extra_set:
                     extra_hits[sym] = val
             to_fetch = [t for t in to_fetch if t not in quotes]
+        elif batch_request and now_m >= _v7_block_until and now_m >= _yahoo_crumb_block_until:
+            # Don't stall foreground refresh on cold fc.yahoo.com + getcrumb round-trips;
+            # warm the crumb asynchronously while crumb-free Tier 2 serves this refresh immediately.
+            warm_quote_providers(has_nse=False)
+
+        # Tier 2 (crumb-free): if v7 batch failed or missed symbols, race /v8/finance/spark
+        # (20 symbols/call) alongside /v8/finance/chart for 0P... mutual funds in parallel.
+        rem_extra = extra_syms if (extra_syms and not extra_hits) else []
+        spark_stocks = [t for t in to_fetch if not _PREFER_NSE and not t.upper().startswith('0P')]
+        spark_req = list(dict.fromkeys(spark_stocks + rem_extra))
+        if len(spark_req) >= 2:
+            early_chart = [t for t in to_fetch if t.upper().startswith('0P')]
+            spark_fut = _coord_pool.submit(_fetch_yahoo_spark_batch, spark_req, pool=_quote_pool)
+            early_futs = {
+                _submit_io(('quote', mode, t), fetch, t, pool=_quote_pool): t
+                for t in early_chart
+            }
+            spark_hits = spark_fut.result()
+            stock_set = set(to_fetch)
+            for sym, val in spark_hits.items():
+                if sym in stock_set:
+                    quotes[sym] = val
+                if sym in extra_set:
+                    extra_hits[sym] = val
+            for future in as_completed(early_futs):
+                ticker = early_futs[future]
+                try:
+                    quotes[ticker] = future.result()
+                except Exception as exc:
+                    errors[ticker] = str(exc)
+            handled = set(early_chart)
+            to_fetch = [t for t in to_fetch if t not in quotes and t not in handled]
 
         if to_fetch:
             futures = {_submit_io(('quote', mode, t), fetch, t, pool=_quote_pool): t for t in to_fetch}
@@ -1019,7 +1139,7 @@ def get_refresh_quotes_and_fx(
     currencies: list[str],
     base: str,
 ) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
-    """Fetch latest stock quotes + live intraday spot FX in a single shared Yahoo v7 batch call."""
+    """Fetch latest stock quotes + live intraday spot FX in a single shared Yahoo batch call."""
     fx_syms = _fx_candidate_symbols(currencies, base) if currencies else []
     quotes, errors, fx_quotes = _get_latest_prices_impl(tickers, extra_batch_symbols=fx_syms)
     fx_result = (
@@ -1043,7 +1163,7 @@ def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
         return
 
     warm_key = ('quote-warm', bool(has_nse), mode, bool(proactive))
-    ttl = 600.0 if proactive else 180.0
+    ttl = 300.0 if proactive else 180.0
     with _cache_lock:
         if _warmed_keys.get(warm_key, 0.0) > now:
             return
@@ -1072,16 +1192,33 @@ def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
 
 
 def keep_providers_warm() -> None:
-    """Called from startup and /health keep-alive pings to keep quote providers warm during long idle spans."""
+    """Called from startup and /health keep-alive pings to keep quote providers and DB pool warm."""
     warm_quote_providers(has_nse=True, proactive=True)
+    now = time.monotonic()
+    db_key = ('db-ping',)
+    with _cache_lock:
+        if _warmed_keys.get(db_key, 0.0) > now:
+            return
+        _warmed_keys[db_key] = now + 240.0
+        _warmed_keys.move_to_end(db_key)
+
+    def _ping_db():
+        try:
+            with engine.connect() as conn:
+                conn.execute(text('SELECT 1'))
+        except Exception:
+            pass
+
+    _bg_pool.submit(_ping_db)
 
 
 def _fetch_chart(ticker: str, start: date, end: date) -> dict:
-    start_epoch = int(pd.Timestamp(start, tz='UTC').timestamp())
-    end_epoch = int((pd.Timestamp(end, tz='UTC') + pd.Timedelta(days=2)).timestamp())
+    start_epoch = int(datetime(start.year, start.month, start.day, tzinfo=timezone.utc).timestamp())
+    end_plus = end + timedelta(days=2)
+    end_epoch = int(datetime(end_plus.year, end_plus.month, end_plus.day, tzinfo=timezone.utc).timestamp())
     info = _yahoo_chart(ticker, {'period1': start_epoch, 'period2': end_epoch,
                                  'interval': '1d', 'includeAdjustedClose': 'false'},
-                        timeout=(1.8, 4.0))
+                        timeout=(0.9, 3.8))
     ts = info.get('timestamp') or []
     closes = (info.get('indicators', {}).get('quote') or [{}])[0].get('close') or []
     utc_offset = int(info.get('meta', {}).get('gmtoffset', 0) or 0)
@@ -1090,10 +1227,24 @@ def _fetch_chart(ticker: str, start: date, end: date) -> dict:
         if v is None:
             continue
         x = float(v)
-        if np.isfinite(x) and x > 0:
+        if math.isfinite(x) and x > 0:
             day = datetime.fromtimestamp(int(t) + utc_offset, tz=timezone.utc).date().isoformat()
             output[day] = round(x, 8)
     return output
+
+
+def _has_business_day(start: date, end: date) -> bool:
+    if start > end:
+        return False
+    days = (end - start).days
+    if days >= 2:
+        return True
+    cur = start
+    while cur <= end:
+        if cur.weekday() < 5:
+            return True
+        cur += timedelta(days=1)
+    return False
 
 
 def _series_records_with_windows(
@@ -1105,6 +1256,7 @@ def _series_records_with_windows(
     *,
     pool: ThreadPoolExecutor | None = None,
     async_write: bool = False,
+    yield_to_fg: bool = False,
 ) -> tuple[dict[str, _CacheRecord], dict[str, str]]:
     """Batch fetch per-symbol date windows using cache records directly (zero dict copying).
 
@@ -1147,69 +1299,77 @@ def _series_records_with_windows(
 
     if jobs:
         begin = time.perf_counter()
-        future_map = {}
-        for symbol, (key, _, windows, _, _) in jobs.items():
-            for a, b in windows:
-                fut = _submit_io(('series', key, a, b), provider, symbol, a, b, pool=pool)
-                future_map[fut] = (symbol, a, b)
-        completed: dict[str, list] = {x: [] for x in jobs}
-        failed: dict[str, bool] = {x: False for x in jobs}
-        for fut in as_completed(future_map):
-            symbol, a, b = future_map[fut]
-            try:
-                chunk = fut.result()
-                if not isinstance(chunk, dict):
-                    raise TypeError('provider did not return a dictionary')
-                entry = jobs[symbol][1]
-                is_contiguous_pre_window = entry is not None and b == entry.start - timedelta(days=1)
-                if not chunk and entry is not None and entry.values and not is_contiguous_pre_window and len(pd.bdate_range(a, b)) > 0:
-                    raise ValueError('No refreshed business-day data; retaining prior prices')
-                completed[symbol].append(((a, b), chunk))
-            except Exception as exc:
-                failed[symbol] = True
-                errors[symbol] = f'Market data unavailable ({type(exc).__name__})'
-        to_save: dict[str, _CacheRecord] = {}
-        ram_only: dict[str, _CacheRecord] = {}
-        stamp = datetime.now(timezone.utc)
-        for symbol, (key, entry, windows, req_start, req_end) in jobs.items():
-            parts = completed[symbol]
-            if failed[symbol] or len(parts) != len(windows):
-                if entry is None:
-                    to_save[key] = _CacheRecord(req_start, req_end, stamp, {})
-                continue
-            parts.sort(key=lambda part: part[0][0])
-            updated = _merge_cache(entry, [p[0] for p in parts], [p[1] for p in parts], stamp)
-            # Skip redundant DB rewrite when force-refresh returned identical data within the hour.
-            if (
-                entry is not None
-                and updated.start == entry.start
-                and updated.end == entry.end
-                and updated.values == entry.values
-                and (stamp - entry.fetched).total_seconds() < 3600
-            ):
-                updated._ord_cache = entry._ord_cache
-                ram_only[key] = updated
-            else:
-                if entry is not None and updated.values == entry.values:
-                    updated._ord_cache = entry._ord_cache
-                to_save[key] = updated
-            if updated.values:
-                result[symbol] = updated
-                errors.pop(symbol, None)
-            else:
-                errors[symbol] = 'No historical quotes available'
-        if ram_only:
-            _store_local_rows(ram_only)
-        if to_save:
-            if async_write:
-                _write_cached_async(to_save)
-            else:
+        job_items = list(jobs.items())
+        batch_size = 8 if yield_to_fg else len(job_items)
+        total_windows = 0
+        for off in range(0, len(job_items), batch_size):
+            if yield_to_fg:
+                _wait_for_foreground_idle(initial_delay=0.0, settle=1.5, max_wait=30.0)
+            chunk_jobs = dict(job_items[off:off + batch_size])
+            future_map = {}
+            for symbol, (key, _, windows, _, _) in chunk_jobs.items():
+                for a, b in windows:
+                    fut = _submit_io(('series', key, a, b), provider, symbol, a, b, pool=pool)
+                    future_map[fut] = (symbol, a, b)
+            total_windows += len(future_map)
+            completed: dict[str, list] = {x: [] for x in chunk_jobs}
+            failed: dict[str, bool] = {x: False for x in chunk_jobs}
+            for fut in as_completed(future_map):
+                symbol, a, b = future_map[fut]
                 try:
-                    _write_cached(to_save)
-                except Exception:
-                    _LOG.exception('Could not persist market cache batch')
+                    chunk = fut.result()
+                    if not isinstance(chunk, dict):
+                        raise TypeError('provider did not return a dictionary')
+                    entry = chunk_jobs[symbol][1]
+                    is_contiguous_pre_window = entry is not None and b == entry.start - timedelta(days=1)
+                    if not chunk and entry is not None and entry.values and not is_contiguous_pre_window and _has_business_day(a, b):
+                        raise ValueError('No refreshed business-day data; retaining prior prices')
+                    completed[symbol].append(((a, b), chunk))
+                except Exception as exc:
+                    failed[symbol] = True
+                    errors[symbol] = f'Market data unavailable ({type(exc).__name__})'
+            to_save: dict[str, _CacheRecord] = {}
+            ram_only: dict[str, _CacheRecord] = {}
+            stamp = datetime.now(timezone.utc)
+            for symbol, (key, entry, windows, req_start, req_end) in chunk_jobs.items():
+                parts = completed[symbol]
+                if failed[symbol] or len(parts) != len(windows):
+                    if entry is None:
+                        to_save[key] = _CacheRecord(req_start, req_end, stamp, {})
+                    continue
+                parts.sort(key=lambda part: part[0][0])
+                updated = _merge_cache(entry, [p[0] for p in parts], [p[1] for p in parts], stamp)
+                # Skip redundant DB rewrite when force-refresh returned identical data within the hour.
+                if (
+                    entry is not None
+                    and updated.start == entry.start
+                    and updated.end == entry.end
+                    and updated.values == entry.values
+                    and (stamp - entry.fetched).total_seconds() < 3600
+                ):
+                    updated._ord_cache = entry._ord_cache
+                    ram_only[key] = updated
+                else:
+                    if entry is not None and updated.values == entry.values:
+                        updated._ord_cache = entry._ord_cache
+                    to_save[key] = updated
+                if updated.values:
+                    result[symbol] = updated
+                    errors.pop(symbol, None)
+                else:
+                    errors[symbol] = 'No historical quotes available'
+            if ram_only:
+                _store_local_rows(ram_only)
+            if to_save:
+                if async_write:
+                    _write_cached_async(to_save)
+                else:
+                    try:
+                        _write_cached(to_save)
+                    except Exception:
+                        _LOG.exception('Could not persist market cache batch')
         _LOG.info('market.historical_fetch seconds=%.2f symbols=%d windows=%d errors=%d',
-                  time.perf_counter()-begin, len(jobs), len(future_map), len(errors))
+                  time.perf_counter()-begin, len(jobs), total_windows, len(errors))
     return result, errors
 
 
@@ -1256,6 +1416,7 @@ def _get_fx_records(
     *,
     async_write: bool = False,
     timeout: tuple[float, float] = (1.5, 3.8),
+    yield_to_fg: bool = False,
 ) -> tuple[dict[str, _CacheRecord], dict[str, str]]:
     names = list(dict.fromkeys(currencies))
     keys = {ccy: f'fx:{ccy}:{base}' for ccy in names if ccy != base}
@@ -1265,6 +1426,7 @@ def _get_fx_records(
         lambda ccy, a, b: _fetch_fx_series(ccy, base, a, b, timeout=timeout),
         pool=pool or _fx_pool,
         async_write=async_write,
+        yield_to_fg=yield_to_fg,
     )
 
 
@@ -1379,7 +1541,7 @@ def _fetch_live_fx_rates(
     base: str,
     preloaded_quotes: dict[str, dict] | None = None,
 ) -> dict[str, float]:
-    """Fetch live intraday spot FX from Yahoo Finance (1 v7 batch call, with v8 chart fallback)."""
+    """Fetch live intraday spot FX from Yahoo Finance (v7 batch -> crumb-free spark -> v8 chart)."""
     if not currencies:
         return {}
     if preloaded_quotes is not None:
@@ -1387,17 +1549,25 @@ def _fetch_live_fx_rates(
         missing = [c for c in currencies if c not in resolved]
         if not missing:
             return resolved
-        # If preloaded v7 quotes were empty (e.g. crumb unavailable), try minimal v8 chart legs below.
         quotes = dict(preloaded_quotes)
     else:
         syms = _fx_candidate_symbols(currencies, base)
-        quotes = _fetch_yahoo_batch(syms) if syms else {}
+        now = time.monotonic()
+        crumb_warm = bool(_yahoo_crumb_state and _yahoo_crumb_state[0] > now and now >= _v7_block_until)
+        if crumb_warm:
+            quotes = _fetch_yahoo_batch(syms) if syms else {}
+            if not quotes and syms:
+                quotes = _fetch_yahoo_spark_batch(syms, pool=_fx_pool)
+        else:
+            quotes = _fetch_yahoo_spark_batch(syms, pool=_fx_pool) if syms else {}
+            if not quotes and syms:
+                quotes = _fetch_yahoo_batch(syms)
         resolved = _resolve_yahoo_fx_rates(currencies, base, quotes)
         missing = [c for c in currencies if c not in resolved]
         if not missing:
             return resolved
 
-    # Minimal Yahoo v8 chart fallback ONLY if v7 batch didn't return quotes (e.g., crumb cooldown).
+    # Minimal Yahoo v8 chart fallback ONLY if both v7 and spark returned no quotes.
     if not quotes and missing:
         dest, _ = _norm_fx_ccy(base)
         fallback_syms: list[str] = []
@@ -1661,7 +1831,7 @@ def peek_cached_history(span: str, *, revision: str, owner=None, mode: str = 'in
 
 def _store_chart_cache(key: tuple, result: dict) -> None:
     with _cache_lock:
-        _chart_rows[key] = (time.monotonic() + 600.0, result)
+        _chart_rows[key] = (time.monotonic() + 3600.0, result)
         _chart_rows.move_to_end(key)
         while len(_chart_rows) > 72:
             _chart_rows.popitem(last=False)
@@ -2181,20 +2351,20 @@ def _investments_daily_arrays(
         if preload_keys:
             _read_cached(preload_keys)
         if need_fx and need_prices and price_keys and fx_keys_list:
-            fjob = _coord_pool.submit(_get_fx_records, ccys, base, market_start, end, False, fx_expand_start)
+            fjob = _coord_pool.submit(_get_fx_records, ccys, base, market_start, end, False, fx_expand_start, async_write=True)
             price_records, price_errors = _series_records_with_windows(
-                price_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool
+                price_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool, async_write=True
             )
             fx_records, fx_errors = fjob.result()
         else:
             if need_prices:
                 price_records, price_errors = _series_records_with_windows(
-                    price_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool
+                    price_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool, async_write=True
                 )
             else:
                 price_records, price_errors = preloaded_prices
             if need_fx:
-                fx_records, fx_errors = _get_fx_records(ccys, base, market_start, end, False, fx_expand_start)
+                fx_records, fx_errors = _get_fx_records(ccys, base, market_start, end, False, fx_expand_start, async_write=True)
             else:
                 fx_records, fx_errors = preloaded_fx
     else:
@@ -2345,7 +2515,7 @@ def _cash_daily_arrays(
 
     if preloaded_fx is None:
         market_start = start - timedelta(days=10)
-        fx_records, fx_errors = _get_fx_records(active_ccys, base_u, market_start, end, False, fx_expand_start)
+        fx_records, fx_errors = _get_fx_records(active_ccys, base_u, market_start, end, False, fx_expand_start, async_write=True)
     else:
         fx_records, fx_errors = preloaded_fx
 
@@ -2500,11 +2670,11 @@ def _calculate_history(
             _read_cached(list(p_keys.values()) + fx_keys_list)
 
         fx_future = (
-            _coord_pool.submit(_get_fx_records, all_ccys, base_u, market_start, end, False, fx_expand_start)
+            _coord_pool.submit(_get_fx_records, all_ccys, base_u, market_start, end, False, fx_expand_start, async_write=True)
             if fx_keys_list else None
         )
         preloaded_prices = (
-            _series_records_with_windows(p_keys, t_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool)
+            _series_records_with_windows(p_keys, t_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_io_pool, async_write=True)
             if p_keys else ({}, {})
         )
         preloaded_fx = fx_future.result() if fx_future is not None else ({}, {})
@@ -2581,14 +2751,14 @@ def warm_history_cache(
     with _cache_lock:
         if _warmed_keys.get(warm_key, 0.0) > now:
             return
-        _warmed_keys[warm_key] = now + 1800.0
+        _warmed_keys[warm_key] = now + 14400.0
         _warmed_keys.move_to_end(warm_key)
         while len(_warmed_keys) > 64:
             _warmed_keys.popitem(last=False)
 
     def _run():
         try:
-            _wait_for_foreground_idle(initial_delay=3.5, settle=1.5, max_wait=30.0)
+            _wait_for_foreground_idle(initial_delay=8.0, settle=2.0, max_wait=60.0)
             end = date.today()
             first_dates = []
             ccys: list[str] = []
@@ -2613,14 +2783,21 @@ def warm_history_cache(
             base_u = base.upper()
             p_keys = {t: 'price:' + t for t in ticker_bounds}
             fx_keys_list = [f'fx:{c}:{base_u}' for c in ccys if c != base_u]
+            _wait_for_foreground_idle(initial_delay=0.0, settle=2.0, max_wait=60.0)
             if p_keys or fx_keys_list:
                 _read_cached(list(p_keys.values()) + fx_keys_list)
             f_fut = (
-                _coord_pool.submit(_get_fx_records, ccys, base_u, fx_start, end, False, None, _fx_pool)
+                _coord_pool.submit(
+                    _get_fx_records, ccys, base_u, fx_start, end, False, None, _fx_pool,
+                    async_write=True, yield_to_fg=True,
+                )
                 if fx_keys_list else None
             )
             if p_keys:
-                _series_records_with_windows(p_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart, pool=_bg_io_pool)
+                _series_records_with_windows(
+                    p_keys, ticker_bounds, False, _HIST_REFRESH_HOURS, _fetch_chart,
+                    pool=_bg_io_pool, async_write=True, yield_to_fg=True,
+                )
             if f_fut is not None:
                 f_fut.result()
         except Exception:

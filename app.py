@@ -337,27 +337,39 @@ def load_cash_state(user: str, db: DBSession) -> tuple[CashMeta, CashData]:
             _pending_parse.pop(parse_key, None)
 
 
-def load_user_states(user: str, db: DBSession) -> tuple[PortfolioMeta, Ledger, CashMeta, CashData]:
-    """Fetch both portfolio & cash metadata in ONE SQL query, skipping CSV downloads on RAM hits."""
-    row = db.execute(
-        select(
-            Portfolio.base_currency,
-            Portfolio.version,
-            Portfolio.updated_at,
-            func.length(Portfolio.csv_text),
-            CashLedger.version,
-            CashLedger.updated_at,
-            func.length(CashLedger.csv_text),
-        )
+def load_user_states(
+    user: str,
+    db: DBSession,
+    *,
+    name_out: list[str | None] | None = None,
+) -> tuple[PortfolioMeta, Ledger, CashMeta, CashData]:
+    """Fetch both portfolio & cash metadata (and optionally User.name) in ONE SQL query, skipping CSV downloads on RAM hits."""
+    cols = [
+        Portfolio.base_currency,
+        Portfolio.version,
+        Portfolio.updated_at,
+        func.length(Portfolio.csv_text),
+        CashLedger.version,
+        CashLedger.updated_at,
+        func.length(CashLedger.csv_text),
+    ]
+    stmt = (
+        select(*cols, *([User.name] if name_out is not None else ()))
         .select_from(Portfolio)
         .outerjoin(CashLedger, CashLedger.user_key == Portfolio.user_key)
-        .where(Portfolio.user_key == user)
-    ).first()
+    )
+    if name_out is not None:
+        stmt = stmt.outerjoin(User, User.key == Portfolio.user_key)
+    row = db.execute(stmt.where(Portfolio.user_key == user)).first()
     if row is None or row[4] is None:
+        if name_out is not None:
+            name_out.append(db.scalar(select(User.name).where(User.key == user)))
         p_meta, ledger = load_portfolio_state(user, db)
         c_meta, cash_data = load_cash_state(user, db)
         return p_meta, ledger, c_meta, cash_data
 
+    if name_out is not None:
+        name_out.append(row[7])
     base_ccy, p_ver, p_upd, p_len = row[0], int(row[1]), row[2], int(row[3] or 0)
     c_ver, c_upd, c_len = int(row[4]), row[5], int(row[6] or 0)
     p_meta = PortfolioMeta(user, base_ccy, p_ver, p_upd)
@@ -491,22 +503,31 @@ def me(
             'authenticated': False,
             'google_enabled': google_enabled,
         }
-    name = db.scalar(select(User.name).where(User.key == user))
     if include_dashboard:
-        p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-        db.close()
-        dash = dashboard_payload(p_meta, ledger, c_meta, cash_data)
-        _, has_nse = ledger.get_inv_hash()
-        background_tasks.add_task(market.warm_quote_providers, has_nse)
-        return {
-            'authenticated': True,
-            'name': name if name else user.rsplit(':', 1)[-1],
-            'google': user.startswith('google:'),
-            'base_currency': p_meta.base_currency,
-            'google_enabled': google_enabled,
-            'dashboard': dash,
-        }
-    base_ccy = db.scalar(select(Portfolio.base_currency).where(Portfolio.user_key == user))
+        with market.foreground_request():
+            name_box: list[str | None] = []
+            p_meta, ledger, c_meta, cash_data = load_user_states(user, db, name_out=name_box)
+            db.close()
+            name = name_box[0] if name_box else None
+            dash = dashboard_payload(p_meta, ledger, c_meta, cash_data)
+            _, has_nse = ledger.get_inv_hash()
+            background_tasks.add_task(market.warm_quote_providers, has_nse)
+            return {
+                'authenticated': True,
+                'name': name if name else user.rsplit(':', 1)[-1],
+                'google': user.startswith('google:'),
+                'base_currency': p_meta.base_currency,
+                'google_enabled': google_enabled,
+                'dashboard': dash,
+            }
+    row = db.execute(
+        select(User.name, Portfolio.base_currency)
+        .select_from(User)
+        .outerjoin(Portfolio, Portfolio.user_key == User.key)
+        .where(User.key == user)
+    ).first()
+    name = row[0] if row else None
+    base_ccy = row[1] if (row and row[1] is not None) else None
     if base_ccy is None:
         base_ccy = get_portfolio(db, user).base_currency
     return {
@@ -729,12 +750,13 @@ def dashboard(
     user: str = Depends(session_user),
     db: DBSession = Depends(db_dep),
 ):
-    p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-    db.close()
-    payload = dashboard_payload(p_meta, ledger, c_meta, cash_data)
-    _, has_nse = ledger.get_inv_hash()
-    background_tasks.add_task(market.warm_quote_providers, has_nse)
-    return payload
+    with market.foreground_request():
+        p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
+        db.close()
+        payload = dashboard_payload(p_meta, ledger, c_meta, cash_data)
+        _, has_nse = ledger.get_inv_hash()
+        background_tasks.add_task(market.warm_quote_providers, has_nse)
+        return payload
 
 
 @app.get('/api/history')

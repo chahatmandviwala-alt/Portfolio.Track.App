@@ -61,7 +61,7 @@ def read_cash_txns(csv_text: str) -> pd.DataFrame:
     d = pd.read_csv(
         StringIO(csv_text),
         sep=';',
-        dtype={'foreign_ccy': 'string', 'txn_type': 'string', 'memo': 'string'},
+        dtype={'foreign_ccy': str, 'txn_type': str, 'memo': str, 'txn_id': str},
         encoding='utf-8-sig',
         keep_default_na=False,
     )
@@ -73,7 +73,10 @@ def read_cash_txns(csv_text: str) -> pd.DataFrame:
         if col not in d.columns:
             d[col] = '' if col in CASH_STR_COLS else 0.0
     for col in CASH_STR_COLS:
-        d[col] = d[col].fillna('').astype(str).str.strip()
+        s = d[col]
+        if s.dtype != object or s.isna().any():
+            s = s.fillna('').astype(str)
+        d[col] = s.str.strip()
     d['foreign_ccy'] = d['foreign_ccy'].str.upper()
     mapped = d['txn_type'].str.upper().map(_TXN_CANONICAL)
     if mapped.isna().any():
@@ -84,8 +87,15 @@ def read_cash_txns(csv_text: str) -> pd.DataFrame:
         s = d[col]
         if not pd.api.types.is_numeric_dtype(s):
             s = s.astype(str).str.replace(',', '.', regex=False)
-        d[col] = pd.to_numeric(s, errors='coerce').fillna(0.0)
-    dt = pd.to_datetime(d['date'], errors='coerce')
+            d[col] = pd.to_numeric(s, errors='coerce').fillna(0.0)
+        elif s.isna().any():
+            d[col] = s.fillna(0.0).astype(float)
+        else:
+            d[col] = s.astype(float, copy=False)
+    dt = pd.to_datetime(d['date'], format='%Y-%m-%d', errors='coerce')
+    if dt.isna().any():
+        bad_mask = dt.isna()
+        dt = dt.where(~bad_mask, pd.to_datetime(d.loc[bad_mask, 'date'], format='mixed', errors='coerce'))
     if dt.isna().any():
         raise ValueError('The cash CSV contains invalid transaction dates.')
     d['date'] = dt

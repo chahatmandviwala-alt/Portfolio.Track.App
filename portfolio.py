@@ -26,7 +26,7 @@ STR_COLS = ['asset','asset_type','side','trade_ccy','ticker']
 def read_trades(csv_text: str) -> pd.DataFrame:
     if not csv_text.strip():
         return pd.DataFrame(columns=INPUT_COLS+['trade_id'])
-    d = pd.read_csv(StringIO(csv_text), sep=';', dtype={'ticker':'string','asset':'string'},
+    d = pd.read_csv(StringIO(csv_text), sep=';', dtype={'ticker': str, 'asset': str, 'asset_type': str, 'side': str, 'trade_ccy': str, 'trade_id': str},
                     encoding='utf-8-sig', keep_default_na=False)
     required = set(INPUT_COLS[:10])
     missing = required - set(d.columns)
@@ -36,15 +36,25 @@ def read_trades(csv_text: str) -> pd.DataFrame:
         if col not in d.columns:
             d[col] = '' if col in STR_COLS else 0.0
     for col in STR_COLS:
-        d[col] = d[col].fillna('').astype(str).str.strip()
+        s = d[col]
+        if s.dtype != object or s.isna().any():
+            s = s.fillna('').astype(str)
+        d[col] = s.str.strip()
     d['side'] = d['side'].str.upper()
     d['trade_ccy'] = d['trade_ccy'].str.upper()
     for col in NUMERIC_COLS:
         s = d[col]
         if not pd.api.types.is_numeric_dtype(s):
             s = s.astype(str).str.replace(',','.',regex=False)
-        d[col] = pd.to_numeric(s, errors='coerce').fillna(0.0)
-    dt = pd.to_datetime(d['trade_date'], errors='coerce')
+            d[col] = pd.to_numeric(s, errors='coerce').fillna(0.0)
+        elif s.isna().any():
+            d[col] = s.fillna(0.0).astype(float)
+        else:
+            d[col] = s.astype(float, copy=False)
+    dt = pd.to_datetime(d['trade_date'], format='%Y-%m-%d %H:%M', errors='coerce')
+    if dt.isna().any():
+        bad_mask = dt.isna()
+        dt = dt.where(~bad_mask, pd.to_datetime(d.loc[bad_mask, 'trade_date'], format='mixed', errors='coerce'))
     if dt.isna().any():
         raise ValueError('The CSV contains invalid trade dates.')
     d['trade_date'] = dt
