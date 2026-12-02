@@ -95,6 +95,9 @@ def read_cash_txns(csv_text: str) -> pd.DataFrame:
     dt = pd.to_datetime(d['date'], format='%Y-%m-%d', errors='coerce')
     if dt.isna().any():
         bad_mask = dt.isna()
+        dt = dt.where(~bad_mask, pd.to_datetime(d.loc[bad_mask, 'date'], format='%Y-%m-%d %H:%M', errors='coerce'))
+    if dt.isna().any():
+        bad_mask = dt.isna()
         dt = dt.where(~bad_mask, pd.to_datetime(d.loc[bad_mask, 'date'], format='mixed', errors='coerce'))
     if dt.isna().any():
         raise ValueError('The cash CSV contains invalid transaction dates.')
@@ -124,7 +127,13 @@ def to_cash_csv(d: pd.DataFrame, include_ids: bool = True) -> str:
     df = d.copy()
     if df.empty:
         return pd.DataFrame(columns=cols).to_csv(index=False, sep=';')
-    df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+    dt = pd.to_datetime(df['date'])
+    has_time = (dt.dt.hour != 0) | (dt.dt.minute != 0)
+    if has_time.any():
+        date_only = dt.dt.strftime('%Y-%m-%d')
+        df['date'] = date_only.where(~has_time, dt.dt.strftime('%Y-%m-%d %H:%M'))
+    else:
+        df['date'] = dt.dt.strftime('%Y-%m-%d')
     return df[cols].to_csv(index=False, sep=';', float_format='%.10g')
 
 
@@ -150,7 +159,7 @@ def ensure_valid_cash_txn(item: dict) -> dict:
             raise ValueError(f'Invalid value for {field}')
         val[field] = num
     try:
-        val['date'] = pd.Timestamp(val['date']).strftime('%Y-%m-%d')
+        val['date'] = pd.Timestamp(val['date']).strftime('%Y-%m-%d %H:%M')
     except Exception:
         raise ValueError('Invalid transaction date')
     if abs(val['foreign_amount']) <= 0:
@@ -179,7 +188,6 @@ def recompute_average_cost(trades_df: pd.DataFrame) -> pd.DataFrame:
     if not pd.api.types.is_datetime64_any_dtype(df['date']):
         df['date'] = pd.to_datetime(df['date'], errors='coerce')
     df['_orig_idx'] = np.arange(len(df), dtype=np.int64)
-    df['_day'] = df['date'].dt.normalize()
 
     order_map = {'BUY': 0, 'CREDIT': 0, 'SELL': 1, 'DEBIT': 1,
                  'Buy': 0, 'Credit': 0, 'Sell': 1, 'Debit': 1}
@@ -188,7 +196,7 @@ def recompute_average_cost(trades_df: pd.DataFrame) -> pd.DataFrame:
     if txn_order.isna().any():
         txn_order = raw_types.astype(str).str.upper().map(order_map).fillna(2)
     df['txn_order'] = txn_order
-    df = df.sort_values(['_day', 'foreign_ccy', 'txn_order', '_orig_idx'], kind='stable')
+    df = df.sort_values(['date', 'foreign_ccy', 'txn_order', '_orig_idx'], kind='stable')
 
     for col in CASH_NUMERIC_COLS:
         if col not in df.columns:
@@ -273,7 +281,7 @@ def recompute_average_cost(trades_df: pd.DataFrame) -> pd.DataFrame:
     df['sale_proceeds_base'] = proceeds_arr
     df['sale_cost_base'] = sale_cost_arr
 
-    return df.drop(columns=['txn_order', '_orig_idx', '_day'])
+    return df.drop(columns=['txn_order', '_orig_idx'])
 
 
 @dataclass(frozen=True)

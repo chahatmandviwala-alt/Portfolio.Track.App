@@ -888,7 +888,7 @@ def add_trade(item: TradeInput, request: Request, user: str = Depends(session_us
     is_buy = val['side'] == 'BUY'
     cash_amount = round(gross + fees, 8) if is_buy else round(max(0.0, gross - fees), 8)
     suggested_cash = {
-        'date': trade_day.isoformat(),
+        'date': val['trade_date'],
         'foreign_ccy': val['trade_ccy'],
         'txn_type': 'Debit' if is_buy else 'Credit',
         'foreign_amount': cash_amount,
@@ -934,7 +934,7 @@ def list_cash_txns(user: str = Depends(session_user), db: DBSession = Depends(db
         return {'rows': []}
     computed = cash_data.get_computed().iloc[::-1]
     ids = computed['txn_id'].astype(str).tolist()
-    dates = pd.to_datetime(computed['date']).dt.strftime('%Y-%m-%d').tolist()
+    dates = pd.to_datetime(computed['date']).dt.strftime('%Y-%m-%d %H:%M').tolist()
     ccys = computed['foreign_ccy'].astype(str).tolist()
     types = computed['txn_type'].astype(str).tolist()
     f_amts = computed['foreign_amount'].to_numpy(dtype=float).tolist()

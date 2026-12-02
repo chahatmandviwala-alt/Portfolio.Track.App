@@ -1788,19 +1788,12 @@ function syncTradeFormMode(){
   tickerEl.disabled = cashMode;
   if(cashMode) tickerEl.value = '';
 
-  $('lbl-date').textContent = cashMode ? 'Date' : 'Trade date / time';
+  $('lbl-date').textContent = cashMode ? 'Date / time' : 'Trade date / time';
   if(dateEl){
-    const curDate = (dateEl.value || '').slice(0, 10) || todayISO();
-    dateEl.closest('label')?.classList.toggle('datetime-field', !cashMode);
-    if(cashMode){
-      if(dateEl.type !== 'date') dateEl.type = 'date';
-      dateEl.value = curDate;
-    } else {
-      const wasDateTime = dateEl.type === 'datetime-local';
-      if(!wasDateTime) dateEl.type = 'datetime-local';
-      if(!wasDateTime || !dateEl.value || !dateEl.value.includes('T')){
-        dateEl.value = `${curDate}T${DEFAULT_TRADE_TIME}`;
-      }
+    if(dateEl.type !== 'datetime-local') dateEl.type = 'datetime-local';
+    if(!dateEl.value || !dateEl.value.includes('T')){
+      const curDate = (dateEl.value || '').slice(0, 10) || todayISO();
+      dateEl.value = `${curDate}T${DEFAULT_TRADE_TIME}`;
     }
     window.__syncDatePickers?.();
   }
@@ -1825,10 +1818,17 @@ function syncTradeFormMode(){
   updateTradePreview();
 }
 
+function normalizeDateTimeInput(raw){
+  const v = String(raw || '').trim();
+  if(!v) return '';
+  if(v.includes('T')) return v.replace('T', ' ');
+  return v.includes(' ') ? v : `${v} ${DEFAULT_TRADE_TIME}`;
+}
+
 function formTrade(form){
   const fd=new FormData(form);const val=Object.fromEntries(fd.entries());
   for(const f of ['quantity','price_trade_ccy','charges_trade_ccy','stt_trade_ccy','fx_to_base','last_price_trade_ccy','last_price_base'])val[f]=Number(val[f]??(f==='fx_to_base'?1:0));
-  val.trade_date=val.trade_date.includes('T')?val.trade_date.replace('T',' '):(val.trade_date.includes(' ')?val.trade_date:`${val.trade_date} ${DEFAULT_TRADE_TIME}`);return val;
+  val.trade_date=normalizeDateTimeInput(val.trade_date);return val;
 }
 
 function updateTradePreview(){
@@ -1896,7 +1896,7 @@ async function submitTrade(e){
     btn.disabled=true;
     if(isCashTradeMode()){
       const payload = {
-        date: (form.elements.trade_date.value || '').slice(0, 10),
+        date: normalizeDateTimeInput(form.elements.trade_date.value),
         foreign_ccy: (form.elements.trade_ccy.value || '').trim().toUpperCase(),
         txn_type: state.cashTxnType,
         foreign_amount: Number(form.elements.quantity.value),
@@ -1908,7 +1908,7 @@ async function submitTrade(e){
       await api('/api/cash/transactions', { method:'POST', body:payload });
       form.reset();
       form.elements.asset_type.value='Cash';
-      form.elements.trade_date.value=todayISO();
+      form.elements.trade_date.value=todayTradeISO();
       $('trade-auto-fx').checked=true;
       $('trade-manual-fx').disabled=true;
       syncTradeFormMode();
@@ -2023,7 +2023,7 @@ function renderCashTxns(){
     const labelMap = { Buy:'FX BUY', Sell:'FX SELL', Credit:'CREDIT', Debit:'DEBIT' };
     const typeLbl = labelMap[r.txn_type] || r.txn_type.toUpperCase();
     const memoPart = r.memo ? ` · ${r.memo}` : '';
-    const sub = `${r.date} · FX ${state.hidden ? '••••' : compact(r.fx_rate, 4)}${memoPart}`;
+    const sub = `${r.date.slice(0,10)} · FX ${state.hidden ? '••••' : compact(r.fx_rate, 4)}${memoPart}`;
     return `<button class="trade-row" data-edit-cash="${html(r.txn_id)}" type="button">${currencyFlag(r.foreign_ccy)}<span class="trade-info"><strong>${html(r.foreign_ccy)} <span class="side-label ${isIn?'buy':'sell'}">${html(typeLbl)}</span></strong><span>${html(sub)}</span></span><span class="trade-amount"><strong>${html(signedFmt(r.foreign_amount, r.foreign_ccy, 2))}</strong><small>${html(fmt(r.base_amount, base, 2))}</small></span></button>`;
   }).join('') : emptyMessage('No cash transactions found', 'Add a Cash transaction in New trade or import cash_txns.csv.', null);
   $('load-more-trades').classList.toggle('hidden', rows.length <= state.tradeLimit);
@@ -2054,7 +2054,7 @@ function openCashEdit(id){
   const row=state.cashTxns.find(t=>t.txn_id===id);if(!row)return;
   state.editCashId=id;
   const form=$('edit-cash-form');
-  form.elements.date.value = row.date;
+  form.elements.date.value = row.date.includes(' ') ? row.date.replace(' ', 'T') : `${row.date}T00:00`;
   form.elements.foreign_ccy.value = row.foreign_ccy;
   form.elements.txn_type.value = row.txn_type;
   form.elements.foreign_amount.value = Math.abs(row.foreign_amount);
@@ -2067,7 +2067,7 @@ async function submitCashEdit(e){
   e.preventDefault();
   const form=e.currentTarget;
   const payload={
-    date: form.elements.date.value,
+    date: normalizeDateTimeInput(form.elements.date.value),
     foreign_ccy: form.elements.foreign_ccy.value.trim().toUpperCase(),
     txn_type: form.elements.txn_type.value,
     foreign_amount: Number(form.elements.foreign_amount.value),
@@ -2085,7 +2085,7 @@ async function submitCashEdit(e){
 }
 async function deleteCashEdit(){
   const row=state.cashTxns.find(t=>t.txn_id===state.editCashId);if(!row)return;
-  if(!confirm(`Delete ${row.txn_type} ${row.foreign_ccy} on ${row.date}?`))return;
+  if(!confirm(`Delete ${row.txn_type} ${row.foreign_ccy} on ${row.date.slice(0,10)}?`))return;
   try{
     await api('/api/cash/transactions/'+encodeURIComponent(state.editCashId),{method:'DELETE'});
     $('edit-cash-dialog').close();
