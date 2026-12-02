@@ -64,6 +64,8 @@ function currencyFlag(ccy, small=false){
   return `<span class="${cls} flag-fallback" aria-hidden="true">${html(code.slice(0,3) || '¤')}</span>`;
 }
 const todayISO = () => new Date().toLocaleDateString('en-CA');
+const DEFAULT_TRADE_TIME = '17:00';
+const todayTradeISO = () => `${todayISO()}T${DEFAULT_TRADE_TIME}`;
 function html(s){ return String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function compact(n,digits=2){const x=Number(n)||0;return new Intl.NumberFormat('en-US',{maximumFractionDigits:digits,minimumFractionDigits:digits}).format(x);}
 function quantityFmt(n){return new Intl.NumberFormat('en-US',{maximumFractionDigits:8,minimumFractionDigits:0}).format(Number(n)||0);}
@@ -1774,6 +1776,7 @@ function syncTradeFormMode(){
 
   const assetEl = f.elements.asset;
   const tickerEl = f.elements.ticker;
+  const dateEl = f.elements.trade_date;
   const priceEl = f.elements.price_trade_ccy;
   const sttEl = f.elements.stt_trade_ccy;
 
@@ -1785,7 +1788,22 @@ function syncTradeFormMode(){
   tickerEl.disabled = cashMode;
   if(cashMode) tickerEl.value = '';
 
-  $('lbl-date').textContent = cashMode ? 'Date' : 'Trade date';
+  $('lbl-date').textContent = cashMode ? 'Date' : 'Trade date / time';
+  if(dateEl){
+    const curDate = (dateEl.value || '').slice(0, 10) || todayISO();
+    dateEl.closest('label')?.classList.toggle('datetime-field', !cashMode);
+    if(cashMode){
+      if(dateEl.type !== 'date') dateEl.type = 'date';
+      dateEl.value = curDate;
+    } else {
+      const wasDateTime = dateEl.type === 'datetime-local';
+      if(!wasDateTime) dateEl.type = 'datetime-local';
+      if(!wasDateTime || !dateEl.value || !dateEl.value.includes('T')){
+        dateEl.value = `${curDate}T${DEFAULT_TRADE_TIME}`;
+      }
+    }
+    window.__syncDatePickers?.();
+  }
   $('lbl-quantity').textContent = cashMode ? 'Amount' : 'Quantity';
 
   $('lbl-price').textContent = cashMode ? 'Price per unit (N/A)' : 'Price per unit';
@@ -1810,7 +1828,7 @@ function syncTradeFormMode(){
 function formTrade(form){
   const fd=new FormData(form);const val=Object.fromEntries(fd.entries());
   for(const f of ['quantity','price_trade_ccy','charges_trade_ccy','stt_trade_ccy','fx_to_base','last_price_trade_ccy','last_price_base'])val[f]=Number(val[f]??(f==='fx_to_base'?1:0));
-  val.trade_date=val.trade_date.includes('T')?val.trade_date.replace('T',' '):val.trade_date+' 00:00';return val;
+  val.trade_date=val.trade_date.includes('T')?val.trade_date.replace('T',' '):(val.trade_date.includes(' ')?val.trade_date:`${val.trade_date} ${DEFAULT_TRADE_TIME}`);return val;
 }
 
 function updateTradePreview(){
@@ -1878,7 +1896,7 @@ async function submitTrade(e){
     btn.disabled=true;
     if(isCashTradeMode()){
       const payload = {
-        date: form.elements.trade_date.value,
+        date: (form.elements.trade_date.value || '').slice(0, 10),
         foreign_ccy: (form.elements.trade_ccy.value || '').trim().toUpperCase(),
         txn_type: state.cashTxnType,
         foreign_amount: Number(form.elements.quantity.value),
@@ -1905,7 +1923,7 @@ async function submitTrade(e){
     const payload={...formTrade(form), side:state.tradeSide, auto_fx:$('trade-auto-fx').checked};
     const res = await api('/api/trades',{method:'POST',body:payload});
     form.reset();
-    form.elements.trade_date.value=todayISO();
+    form.elements.trade_date.value=todayTradeISO();
     $('trade-auto-fx').checked=true;
     $('trade-manual-fx').disabled=true;
     syncTradeFormMode();
@@ -2230,7 +2248,7 @@ function bindEvents(){
     catch(error){toast(error.message,true);}finally{btn.disabled=false;}
   });
 
-  $('trade-form').elements.trade_date.value=todayISO();
+  $('trade-form').elements.trade_date.value=todayTradeISO();
   $('trade-form').addEventListener('submit',submitTrade);
   $('trade-form').addEventListener('input',updateTradePreview);
   $('trade-asset-type').addEventListener('change',syncTradeFormMode);

@@ -76,6 +76,7 @@
         display.classList.remove('is-placeholder');
       };
       const sync = () => pickers.forEach(renderPicker);
+      window.__syncDatePickers = sync;
       for (const input of pickers) {
         input.addEventListener('input', () => renderPicker(input));
         input.addEventListener('change', () => renderPicker(input));
@@ -97,7 +98,7 @@
     });
   </script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-  <script defer src="/static/app.js?v=36"></script>
+  <script defer src="/static/app.js?v=37"></script>
   <script async src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" onload="window.__onEchartsReady&&window.__onEchartsReady()"></script>
 </head>
 <body>
@@ -348,7 +349,7 @@
               <div class="field-grid">
                 <label><span id="lbl-asset">Asset name</span> <input name="asset" placeholder="e.g. APPLE" required></label>
                 <label><span id="lbl-ticker">Ticker (yFinance)</span> <input name="ticker" placeholder="e.g. AAPL"></label>
-                <label><span id="lbl-date">Trade date</span> <span class="date-input-wrap"><span class="date-display" aria-hidden="true">Select date</span><input type="date" name="trade_date" required></span></label>
+                <label class="datetime-field"><span id="lbl-date">Trade date / time</span> <span class="date-input-wrap"><span class="date-display" aria-hidden="true">Select date &amp; time</span><input type="datetime-local" name="trade_date" required></span></label>
                 <label>Asset class <select name="asset_type" id="trade-asset-type"><option value="Stock">Stock</option><option value="Fund">Fund</option><option value="ETF">ETF</option><option value="Crypto">Crypto</option><option value="Cash">Cash</option></select></label>
                 <label><span id="lbl-quantity">Quantity</span> <input type="number" name="quantity" min="0.00000001" step="any" placeholder="0.00" required></label>
                 <label><span id="lbl-price">Price per unit</span> <input type="number" name="price_trade_ccy" min="0" step="any" placeholder="0.00" required></label>
