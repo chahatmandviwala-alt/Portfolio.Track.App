@@ -1344,8 +1344,49 @@ function renderDevelopmentHeadline(series, scrubPoint=null){
 // Click/touch-and-hold scrubbing controller for the development chart.
 const chartScrub = {
   timer:null, active:false, mode:null,
-  startX:0, startY:0, lastX:0, lastTouchEnd:0
+  startX:0, startY:0, lastX:0, lastTouchEnd:0,
+  lastHapticAt:0, iosLabel:null
 };
+
+const _IS_IOS_TOUCH = typeof navigator !== 'undefined' && (
+  /iP(hone|ad|od)/i.test(navigator.userAgent || '') ||
+  (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1)
+);
+
+function triggerChartHaptic(kind='tick'){
+  const now = performance.now();
+  const hasVibrate = typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
+  if(hasVibrate){
+    const minGap = kind === 'start' ? 0 : 35;
+    if(minGap && now - chartScrub.lastHapticAt < minGap) return;
+    chartScrub.lastHapticAt = now;
+    try{ navigator.vibrate(kind === 'start' ? 10 : 8); }catch(_){}
+    return;
+  }
+  if(!_IS_IOS_TOUCH || typeof document === 'undefined' || !document.body) return;
+  const minGap = kind === 'start' ? 0 : 45;
+  if(minGap && now - chartScrub.lastHapticAt < minGap) return;
+  chartScrub.lastHapticAt = now;
+  try{
+    if(!chartScrub.iosLabel){
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('switch', '');
+      input.id = '__chart-haptic-switch';
+      input.tabIndex = -1;
+      input.setAttribute('aria-hidden', 'true');
+      input.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;margin:0;padding:0;border:0;';
+      const label = document.createElement('label');
+      label.htmlFor = input.id;
+      label.setAttribute('aria-hidden', 'true');
+      label.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;margin:0;padding:0;';
+      document.body.appendChild(input);
+      document.body.appendChild(label);
+      chartScrub.iosLabel = label;
+    }
+    chartScrub.iosLabel.click();
+  }catch(_){}
+}
 
 function chartIndexFromClientX(clientX){
   const pts=state.chartPoints;
@@ -1380,9 +1421,13 @@ function chartIndexFromClientX(clientX){
 function updateChartScrubAt(clientX){
   const idx=chartIndexFromClientX(clientX);
   if(idx<0 || idx===state.chartScrubIndex)return;
+  const movedFromPrev = state.chartScrubIndex !== null;
   state.chartScrubIndex=idx;
   const pt=state.chartPoints[idx];
   if(!pt)return;
+  if(movedFromPrev && chartScrub.mode==='touch'){
+    triggerChartHaptic('tick');
+  }
   renderDevelopmentHeadline(currentHistorySeries(), pt);
   if(state.chart){
     try{ state.chart.dispatchAction({type:'showTip',seriesIndex:0,dataIndex:idx}); }catch(_){}
@@ -1395,6 +1440,7 @@ function endChartScrub(){
   const wasActive=chartScrub.active;
   chartScrub.active=false;
   chartScrub.mode=null;
+  chartScrub.lastHapticAt=0;
   state.chartScrubIndex=null;
   $('history-chart')?.classList.remove('is-scrubbing');
   if(wasActive){
@@ -1429,7 +1475,7 @@ function bindChartScrub(){
       if(chartScrub.mode!=='touch' || !state.chartPoints.length)return;
       chartScrub.active=true;
       target.classList.add('is-scrubbing');
-      try{ navigator.vibrate?.(10); }catch(_){}
+      triggerChartHaptic('start');
       updateChartScrubAt(chartScrub.lastX);
     }, HOLD_MS);
   },{passive:true});
@@ -1492,6 +1538,114 @@ function bindChartScrub(){
   window.addEventListener('blur',()=>{
     if(chartScrub.mode) endChartScrub();
   });
+}
+
+const MAIN_TABS = ['home', 'analytics', 'trade', 'history', 'tax'];
+
+function bindMobileTabSwipe(){
+  const wrap = document.querySelector('.main-wrap');
+  if(!wrap || wrap.dataset.swipeBound) return;
+  wrap.dataset.swipeBound = '1';
+
+  const EDGE_GUARD_PX = 24;
+  const MIN_SWIPE_PX = 60;
+  const FAST_SWIPE_PX = 42;
+  const FAST_VELOCITY = 0.35;
+  const MAX_DURATION_MS = 650;
+  const LOCK_THRESHOLD_PX = 10;
+
+  let tracking = false;
+  let lockedAxis = null;
+  let startX = 0, startY = 0, lastX = 0, lastY = 0, startTime = 0;
+
+  const hasHorizontalScrollAncestor = (el) => {
+    let cur = el;
+    while(cur && cur !== wrap && cur !== document.body){
+      if(cur.scrollWidth > cur.clientWidth + 2){
+        const ox = getComputedStyle(cur).overflowX;
+        if(ox === 'auto' || ox === 'scroll') return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  wrap.addEventListener('touchstart', e => {
+    tracking = false;
+    lockedAxis = null;
+    if(e.touches.length !== 1) return;
+    if(!state.user || MAIN_TABS.indexOf(state.view) === -1) return;
+    if(window.matchMedia('(min-width: 960px)').matches) return;
+    if(document.querySelector('dialog[open]')) return;
+    if(chartScrub.active) return;
+
+    const target = e.target;
+    if(target && target.closest){
+      if(target.closest('#history-chart, #home-sort-menu, input, textarea, select, [contenteditable="true"]')) return;
+      if(hasHorizontalScrollAncestor(target)) return;
+    }
+
+    const t = e.touches[0];
+    if(t.clientX < EDGE_GUARD_PX || t.clientX > window.innerWidth - EDGE_GUARD_PX) return;
+
+    tracking = true;
+    startX = lastX = t.clientX;
+    startY = lastY = t.clientY;
+    startTime = Date.now();
+  }, {passive: true});
+
+  wrap.addEventListener('touchmove', e => {
+    if(!tracking) return;
+    if(e.touches.length !== 1 || chartScrub.active){
+      tracking = false;
+      return;
+    }
+    const t = e.touches[0];
+    lastX = t.clientX;
+    lastY = t.clientY;
+    if(!lockedAxis){
+      const dx = Math.abs(lastX - startX);
+      const dy = Math.abs(lastY - startY);
+      if(dx >= LOCK_THRESHOLD_PX || dy >= LOCK_THRESHOLD_PX){
+        if(dy > dx * 0.75){
+          lockedAxis = 'y';
+          tracking = false;
+        } else {
+          lockedAxis = 'x';
+        }
+      }
+    }
+  }, {passive: true});
+
+  wrap.addEventListener('touchend', e => {
+    if(!tracking) return;
+    tracking = false;
+    if(chartScrub.active || document.querySelector('dialog[open]')) return;
+    const t = e.changedTouches && e.changedTouches[0];
+    const endX = t ? t.clientX : lastX;
+    const endY = t ? t.clientY : lastY;
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const dt = Math.max(1, Date.now() - startTime);
+    if(dt > MAX_DURATION_MS) return;
+    if(absX <= absY * 1.5) return;
+    const isSwipe = absX >= MIN_SWIPE_PX || (absX >= FAST_SWIPE_PX && (absX / dt) >= FAST_VELOCITY);
+    if(!isSwipe) return;
+
+    const curIdx = MAIN_TABS.indexOf(state.view);
+    if(curIdx === -1) return;
+    const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
+    if(nextIdx >= 0 && nextIdx < MAIN_TABS.length){
+      nav(MAIN_TABS[nextIdx]);
+    }
+  }, {passive: true});
+
+  wrap.addEventListener('touchcancel', () => {
+    tracking = false;
+    lockedAxis = null;
+  }, {passive: true});
 }
 
 function resampleChartData(prevData, targetLen){
@@ -2169,6 +2323,7 @@ async function importCashFile(e){const file=e.target.files[0];if(!file)return;
 function bindEvents(){
   bindAssetLogoImages();
   bindChartScrub();
+  bindMobileTabSwipe();
   document.querySelectorAll('[data-tab]').forEach(el=>{
     el.addEventListener('click',()=>nav(el.dataset.tab));
     if(el.getAttribute('role')==='button'){
