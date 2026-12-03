@@ -159,19 +159,27 @@ function closeSortMenu(){
   if(menu) menu.classList.add('hidden');
   if(btn) btn.setAttribute('aria-expanded','false');
 }
-function nav(tab){
-  if(!state.user)return;
-  closeSortMenu();
-  endChartScrub();
-  state.view=tab;
-  document.querySelectorAll('.view').forEach(el=>el.classList.toggle('active',el.id==='view-'+tab));
+function setActiveNavButtons(tab){
   document.querySelectorAll('.nav-btn').forEach(btn=>{
     const active=btn.dataset.tab===tab;btn.classList.toggle('active',active);
     if(active)btn.setAttribute('aria-current','page');else btn.removeAttribute('aria-current');
   });
+}
+function nav(tab, opts={}){
+  if(!state.user)return;
+  if(!opts.fromSwipe && typeof tabSwipeCancel === 'function') tabSwipeCancel();
+  closeSortMenu();
+  endChartScrub();
+  state.view=tab;
+  document.querySelectorAll('.view').forEach(el=>{
+    const active=el.id==='view-'+tab;
+    el.classList.toggle('no-enter-anim', !!(opts.fromSwipe && active));
+    el.classList.toggle('active', active);
+  });
+  setActiveNavButtons(tab);
   window.scrollTo({top:0,behavior:'instant'});
   if(tab==='analytics'){
-    renderAnalytics();
+    if(!opts.prepped) renderAnalytics();
     setTimeout(()=>{
       fitCapitalTileLabels($('capital-chart'));
       state.cashDonutChart?.resize();
@@ -179,8 +187,8 @@ function nav(tab){
     },35);
   }
   if(tab==='home'){setTimeout(()=>state.chart?.resize(),40);}
-  if(tab==='history')loadHistoryData();
-  if(tab==='tax')loadTax();
+  if(tab==='history' && !opts.prepped)loadHistoryData();
+  if(tab==='tax' && !opts.prepped)loadTax();
   if(tab==='account')renderAccount();
 }
 
@@ -1345,47 +1353,16 @@ function renderDevelopmentHeadline(series, scrubPoint=null){
 const chartScrub = {
   timer:null, active:false, mode:null,
   startX:0, startY:0, lastX:0, lastTouchEnd:0,
-  lastHapticAt:0, iosLabel:null
+  lastHapticAt:0
 };
 
-const _IS_IOS_TOUCH = typeof navigator !== 'undefined' && (
-  /iP(hone|ad|od)/i.test(navigator.userAgent || '') ||
-  (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1)
-);
-
 function triggerChartHaptic(kind='tick'){
+  if(typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
   const now = performance.now();
-  const hasVibrate = typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function';
-  if(hasVibrate){
-    const minGap = kind === 'start' ? 0 : 35;
-    if(minGap && now - chartScrub.lastHapticAt < minGap) return;
-    chartScrub.lastHapticAt = now;
-    try{ navigator.vibrate(kind === 'start' ? 10 : 8); }catch(_){}
-    return;
-  }
-  if(!_IS_IOS_TOUCH || typeof document === 'undefined' || !document.body) return;
-  const minGap = kind === 'start' ? 0 : 45;
+  const minGap = kind === 'start' ? 0 : 35;
   if(minGap && now - chartScrub.lastHapticAt < minGap) return;
   chartScrub.lastHapticAt = now;
-  try{
-    if(!chartScrub.iosLabel){
-      const input = document.createElement('input');
-      input.type = 'checkbox';
-      input.setAttribute('switch', '');
-      input.id = '__chart-haptic-switch';
-      input.tabIndex = -1;
-      input.setAttribute('aria-hidden', 'true');
-      input.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;margin:0;padding:0;border:0;';
-      const label = document.createElement('label');
-      label.htmlFor = input.id;
-      label.setAttribute('aria-hidden', 'true');
-      label.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;z-index:-1;margin:0;padding:0;';
-      document.body.appendChild(input);
-      document.body.appendChild(label);
-      chartScrub.iosLabel = label;
-    }
-    chartScrub.iosLabel.click();
-  }catch(_){}
+  try{ navigator.vibrate(kind === 'start' ? 10 : 8); }catch(_){}
 }
 
 function chartIndexFromClientX(clientX){
@@ -1541,6 +1518,7 @@ function bindChartScrub(){
 }
 
 const MAIN_TABS = ['home', 'analytics', 'trade', 'history', 'tax'];
+var tabSwipeCancel = null;
 
 function bindMobileTabSwipe(){
   const wrap = document.querySelector('.main-wrap');
@@ -1548,15 +1526,30 @@ function bindMobileTabSwipe(){
   wrap.dataset.swipeBound = '1';
 
   const EDGE_GUARD_PX = 24;
-  const MIN_SWIPE_PX = 60;
-  const FAST_SWIPE_PX = 42;
-  const FAST_VELOCITY = 0.35;
-  const MAX_DURATION_MS = 650;
-  const LOCK_THRESHOLD_PX = 10;
+  const LOCK_THRESHOLD_PX = 8;
+  const PAGE_GAP_PX = 16;
+  const COMMIT_RATIO = 0.28;
+  const FLICK_PX = 48;
+  const FLICK_VELOCITY = 0.4;
+  const SETTLE_MS = 260;
+  const SNAPBACK_MS = 230;
+  const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
   let tracking = false;
   let lockedAxis = null;
-  let startX = 0, startY = 0, lastX = 0, lastY = 0, startTime = 0;
+  let startX = 0, startY = 0, lastX = 0, lastY = 0, lockOffsetX = 0;
+  let prevX = 0, prevTime = 0, lastTime = 0;
+  let curIdx = -1;
+  let curView = null;
+  let neighborView = null;
+  let neighborTab = null;
+  let neighborDir = 0;
+  let baseScrollY = 0;
+  let wrapWidth = 0;
+  let pageStride = 0;
+  let settleTimer = null;
+  let pendingCommitTab = null;
+  let preppedTabs = new Set();
 
   const hasHorizontalScrollAncestor = (el) => {
     let cur = el;
@@ -1570,11 +1563,96 @@ function bindMobileTabSwipe(){
     return false;
   };
 
+  const resetPaneStyles = (el) => {
+    if(!el) return;
+    el.classList.remove('is-swipe-current', 'is-swipe-neighbor');
+    el.style.transform = '';
+    el.style.transition = '';
+    el.style.top = '';
+  };
+
+  const cleanupSwipeDom = () => {
+    clearTimeout(settleTimer);
+    settleTimer = null;
+    wrap.classList.remove('is-tab-swiping');
+    resetPaneStyles(curView);
+    resetPaneStyles(neighborView);
+    curView = null;
+    neighborView = null;
+    neighborTab = null;
+    neighborDir = 0;
+    pendingCommitTab = null;
+    preppedTabs.clear();
+  };
+
+  const finalizeSettle = () => {
+    const commitTab = pendingCommitTab;
+    const wasPrepped = commitTab ? preppedTabs.has(commitTab) : false;
+    cleanupSwipeDom();
+    if(commitTab && commitTab !== state.view){
+      nav(commitTab, { fromSwipe: true, prepped: wasPrepped });
+    }
+  };
+
+  tabSwipeCancel = () => {
+    tracking = false;
+    lockedAxis = null;
+    if(curView || neighborView || settleTimer){
+      cleanupSwipeDom();
+    }
+  };
+
+  const prepareNeighborContent = (tab) => {
+    if(preppedTabs.has(tab)) return;
+    if(tab === 'analytics'){
+      renderAnalytics();
+      fitCapitalTileLabels($('capital-chart'));
+      state.cashDonutChart?.resize();
+      state.navDonutChart?.resize();
+      preppedTabs.add(tab);
+    } else if(tab === 'history'){
+      loadHistoryData();
+      preppedTabs.add(tab);
+    } else if(tab === 'tax'){
+      if(!state.lastTax){
+        loadTax();
+        preppedTabs.add(tab);
+      }
+    } else if(tab === 'home'){
+      state.chart?.resize();
+    } else if(tab === 'trade'){
+      window.__syncDatePickers?.();
+    }
+  };
+
+  const mountNeighbor = (dir) => {
+    const targetTab = dir ? MAIN_TABS[curIdx + dir] || null : null;
+    if(targetTab === neighborTab && dir === neighborDir) return;
+    if(neighborView){
+      resetPaneStyles(neighborView);
+      neighborView = null;
+    }
+    neighborTab = targetTab;
+    neighborDir = targetTab ? dir : 0;
+    if(!targetTab) return;
+    const el = $('view-' + targetTab);
+    if(!el){ neighborTab = null; neighborDir = 0; return; }
+    neighborView = el;
+    el.style.transition = 'none';
+    el.style.top = `${baseScrollY}px`;
+    el.style.transform = `translate3d(${neighborDir * pageStride}px, 0, 0)`;
+    el.classList.add('is-swipe-neighbor');
+    prepareNeighborContent(targetTab);
+  };
+
   wrap.addEventListener('touchstart', e => {
+    if(settleTimer !== null) finalizeSettle();
     tracking = false;
     lockedAxis = null;
     if(e.touches.length !== 1) return;
-    if(!state.user || MAIN_TABS.indexOf(state.view) === -1) return;
+    if(!state.user) return;
+    const idx = MAIN_TABS.indexOf(state.view);
+    if(idx === -1) return;
     if(window.matchMedia('(min-width: 960px)').matches) return;
     if(document.querySelector('dialog[open]')) return;
     if(chartScrub.active) return;
@@ -1589,63 +1667,124 @@ function bindMobileTabSwipe(){
     if(t.clientX < EDGE_GUARD_PX || t.clientX > window.innerWidth - EDGE_GUARD_PX) return;
 
     tracking = true;
-    startX = lastX = t.clientX;
+    curIdx = idx;
+    startX = lastX = prevX = t.clientX;
     startY = lastY = t.clientY;
-    startTime = Date.now();
+    lastTime = prevTime = Date.now();
+    lockOffsetX = 0;
   }, {passive: true});
 
   wrap.addEventListener('touchmove', e => {
     if(!tracking) return;
     if(e.touches.length !== 1 || chartScrub.active){
+      if(lockedAxis === 'x') cleanupSwipeDom();
       tracking = false;
+      lockedAxis = null;
       return;
     }
     const t = e.touches[0];
+    const now = Date.now();
+    if(now - lastTime >= 16){
+      prevX = lastX;
+      prevTime = lastTime;
+    }
     lastX = t.clientX;
     lastY = t.clientY;
-    if(!lockedAxis){
-      const dx = Math.abs(lastX - startX);
-      const dy = Math.abs(lastY - startY);
-      if(dx >= LOCK_THRESHOLD_PX || dy >= LOCK_THRESHOLD_PX){
-        if(dy > dx * 0.75){
-          lockedAxis = 'y';
-          tracking = false;
-        } else {
-          lockedAxis = 'x';
-        }
-      }
-    }
-  }, {passive: true});
+    lastTime = now;
 
-  wrap.addEventListener('touchend', e => {
+    const rawDx = lastX - startX;
+    const rawDy = lastY - startY;
+
+    if(!lockedAxis){
+      const absX = Math.abs(rawDx);
+      const absY = Math.abs(rawDy);
+      if(absX < LOCK_THRESHOLD_PX && absY < LOCK_THRESHOLD_PX) return;
+      if(absY > absX * 0.8){
+        lockedAxis = 'y';
+        tracking = false;
+        return;
+      }
+      const activeEl = $('view-' + MAIN_TABS[curIdx]);
+      if(!activeEl){ tracking = false; return; }
+      lockedAxis = 'x';
+      lockOffsetX = Math.sign(rawDx) * LOCK_THRESHOLD_PX;
+      curView = activeEl;
+      baseScrollY = Math.max(0, window.scrollY || 0);
+      wrapWidth = wrap.clientWidth || window.innerWidth || 375;
+      pageStride = wrapWidth + PAGE_GAP_PX;
+      closeSortMenu();
+      wrap.classList.add('is-tab-swiping');
+      curView.style.transition = 'none';
+      curView.classList.add('is-swipe-current');
+    }
+
+    e.preventDefault();
+    const effDx = rawDx - lockOffsetX;
+    const dir = effDx < 0 ? 1 : (effDx > 0 ? -1 : (rawDx < 0 ? 1 : (rawDx > 0 ? -1 : 0)));
+    mountNeighbor(dir);
+
+    if(neighborView && neighborDir){
+      const clamped = Math.max(-pageStride, Math.min(pageStride, effDx));
+      curView.style.transform = `translate3d(${clamped}px, 0, 0)`;
+      neighborView.style.transform = `translate3d(${clamped + neighborDir * pageStride}px, 0, 0)`;
+    } else if(curView){
+      const resist = Math.sign(effDx) * Math.min(68, Math.abs(effDx) * 0.28);
+      curView.style.transform = `translate3d(${resist}px, 0, 0)`;
+    }
+  }, {passive: false});
+
+  const finishGesture = (cancelled, e) => {
     if(!tracking) return;
     tracking = false;
-    if(chartScrub.active || document.querySelector('dialog[open]')) return;
-    const t = e.changedTouches && e.changedTouches[0];
-    const endX = t ? t.clientX : lastX;
-    const endY = t ? t.clientY : lastY;
-    const dx = endX - startX;
-    const dy = endY - startY;
-    const absX = Math.abs(dx);
-    const absY = Math.abs(dy);
-    const dt = Math.max(1, Date.now() - startTime);
-    if(dt > MAX_DURATION_MS) return;
-    if(absX <= absY * 1.5) return;
-    const isSwipe = absX >= MIN_SWIPE_PX || (absX >= FAST_SWIPE_PX && (absX / dt) >= FAST_VELOCITY);
-    if(!isSwipe) return;
-
-    const curIdx = MAIN_TABS.indexOf(state.view);
-    if(curIdx === -1) return;
-    const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
-    if(nextIdx >= 0 && nextIdx < MAIN_TABS.length){
-      nav(MAIN_TABS[nextIdx]);
+    if(lockedAxis !== 'x' || !curView){
+      lockedAxis = null;
+      return;
     }
-  }, {passive: true});
-
-  wrap.addEventListener('touchcancel', () => {
-    tracking = false;
     lockedAxis = null;
-  }, {passive: true});
+    const t = e && e.changedTouches && e.changedTouches[0];
+    const endX = t ? t.clientX : lastX;
+    const effDx = (endX - startX) - lockOffsetX;
+    const recentDx = endX - prevX;
+    const recentDt = Math.max(1, Date.now() - prevTime);
+    const recentVx = Math.abs(recentDx) / recentDt;
+
+    const dirMatches = neighborDir !== 0 && Math.sign(effDx) === -neighborDir;
+    const passedDistance = Math.abs(effDx) >= wrapWidth * COMMIT_RATIO;
+    const passedFlick = Math.abs(effDx) >= FLICK_PX && recentVx >= FLICK_VELOCITY && Math.sign(recentDx) === -neighborDir;
+    const shouldCommit = !cancelled && !chartScrub.active && !document.querySelector('dialog[open]')
+      && !!neighborView && !!neighborTab && dirMatches && (passedDistance || passedFlick);
+
+    const dur = shouldCommit ? SETTLE_MS : SNAPBACK_MS;
+    const trans = `transform ${dur}ms ${EASE}`;
+    curView.style.transition = trans;
+    if(neighborView) neighborView.style.transition = trans;
+
+    if(shouldCommit){
+      pendingCommitTab = neighborTab;
+      setActiveNavButtons(neighborTab);
+      curView.style.transform = `translate3d(${-neighborDir * pageStride}px, 0, 0)`;
+      neighborView.style.transform = 'translate3d(0, 0, 0)';
+    } else {
+      pendingCommitTab = null;
+      curView.style.transform = 'translate3d(0, 0, 0)';
+      if(neighborView) neighborView.style.transform = `translate3d(${neighborDir * pageStride}px, 0, 0)`;
+    }
+
+    const watchEl = curView;
+    const onEnd = (ev) => {
+      if(ev && ev.target !== watchEl) return;
+      watchEl.removeEventListener('transitionend', onEnd);
+      finalizeSettle();
+    };
+    watchEl.addEventListener('transitionend', onEnd);
+    settleTimer = setTimeout(() => {
+      watchEl.removeEventListener('transitionend', onEnd);
+      finalizeSettle();
+    }, dur + 50);
+  };
+
+  wrap.addEventListener('touchend', e => finishGesture(false, e), {passive: true});
+  wrap.addEventListener('touchcancel', e => finishGesture(true, e), {passive: true});
 }
 
 function resampleChartData(prevData, targetLen){

@@ -126,3 +126,27 @@ input[type="datetime-local"]::-webkit-date-and-time-value {
     cursor: auto;
   }
 }
+
+/* Interactive horizontal swipe transition between the 5 main tabs on mobile. */
+.main-wrap.is-tab-swiping {
+  position: relative;
+  overflow-x: clip;
+}
+.view.is-swipe-current,
+.view.is-swipe-neighbor {
+  display: block;
+  animation: none !important;
+  will-change: transform;
+}
+.view.is-swipe-neighbor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  padding-left: inherit;
+  padding-right: inherit;
+}
+.view.no-enter-anim {
+  animation: none !important;
+}
+
