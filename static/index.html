@@ -98,7 +98,7 @@
     });
   </script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-  <script defer src="/static/app.js?v=40"></script>
+  <script defer src="/static/app.js?v=41"></script>
   <script async src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js" onload="window.__onEchartsReady&&window.__onEchartsReady()"></script>
 </head>
 <body>
@@ -489,6 +489,20 @@
       <div class="dialog-buttons">
         <button id="cash-sync-skip" type="button" class="outline-btn">No, skip</button>
         <button id="cash-sync-confirm" type="button" class="primary-btn">Yes, register cash</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="csv-export-dialog" class="edit-dialog cash-sync-dialog">
+    <div class="cash-sync-body">
+      <div class="dialog-top">
+        <div><p class="eyebrow">EXPORT CSV</p></div>
+        <button class="x-btn" type="button" id="close-csv-export" aria-label="Close">✕</button>
+      </div>
+      <p class="cash-sync-copy" id="csv-export-summary">Your CSV file is ready to save.</p>
+      <div class="dialog-buttons">
+        <button id="csv-export-cancel" type="button" class="outline-btn">Close</button>
+        <button id="csv-export-save" type="button" class="primary-btn">Save / Share</button>
       </div>
     </div>
   </dialog>

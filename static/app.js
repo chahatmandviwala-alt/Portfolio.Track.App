@@ -14,7 +14,7 @@ const state = {
   capitalChart:null, capitalFocus:null,
   cashDonutChart:null, navDonutChart:null,
   theme:localStorage.getItem('track-theme')==='light'?'light':'dark',
-  tradeLimit:55, editId:null, editCashId:null, pendingCashSync:null, lastTax:null, busy:false
+  tradeLimit:55, editId:null, editCashId:null, pendingCashSync:null, pendingCsvExport:null, lastTax:null, busy:false
 };
 const inFlightHistory = new Map();
 const icons = { Stock:'S', Fund:'F', ETF:'E', Crypto:'₿', Cash:'¤' };
@@ -2459,6 +2459,129 @@ async function importCashFile(e){const file=e.target.files[0];if(!file)return;
   catch(err){toast(err.message,true);}finally{e.target.value='';}
 }
 
+function isIOS(){
+  const ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+function isStandaloneMode(){
+  return !!(window.navigator.standalone || window.matchMedia?.('(display-mode: standalone)')?.matches);
+}
+function parseExportFilename(disposition, fallback){
+  const m = /filename\*=UTF-8''([^;\n]+)|filename="([^"]+)"|filename=([^;\n]+)/i.exec(disposition || '');
+  if(!m) return fallback;
+  const raw = (m[1] || m[2] || m[3] || '').trim();
+  if(!raw) return fallback;
+  try { return decodeURIComponent(raw); } catch(_) { return raw; }
+}
+function closeCsvExportDialog(){
+  const pending = state.pendingCsvExport;
+  state.pendingCsvExport = null;
+  if(pending?.blobUrl){
+    try { URL.revokeObjectURL(pending.blobUrl); } catch(_) {}
+  }
+  const dlg = $('csv-export-dialog');
+  if(dlg?.open) dlg.close();
+}
+function openCsvExportDialog(file, filename, canShare){
+  closeCsvExportDialog();
+  state.pendingCsvExport = { file, filename, canShare, blobUrl: null };
+  const summary = $('csv-export-summary');
+  const saveBtn = $('csv-export-save');
+  if(summary){
+    summary.innerHTML = canShare
+      ? `<strong>${html(filename)}</strong> is ready. Tap Save / Share and choose <em>Save to Files</em>.`
+      : (isStandaloneMode()
+        ? `<strong>${html(filename)}</strong> is ready to copy.`
+        : `<strong>${html(filename)}</strong> is ready to download.`);
+  }
+  if(saveBtn){
+    saveBtn.textContent = canShare ? 'Save / Share' : (isStandaloneMode() ? 'Copy CSV' : 'Download CSV');
+  }
+  $('csv-export-dialog')?.showModal();
+}
+function triggerCsvExportSave(){
+  const pending = state.pendingCsvExport;
+  if(!pending){ closeCsvExportDialog(); return; }
+  if(pending.canShare){
+    // Call navigator.share synchronously inside the tap handler so iOS WebKit
+    // always receives fresh transient user activation.
+    navigator.share({ files: [pending.file] })
+      .then(() => closeCsvExportDialog())
+      .catch(err => {
+        if(err?.name === 'AbortError') return;
+        toast(err?.message || 'Could not open share sheet', true);
+      });
+    return;
+  }
+  if(!isStandaloneMode()){
+    if(!pending.blobUrl) pending.blobUrl = URL.createObjectURL(pending.file);
+    const a = document.createElement('a');
+    a.href = pending.blobUrl;
+    a.download = pending.filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    const urlToRevoke = pending.blobUrl;
+    pending.blobUrl = null;
+    setTimeout(() => { try { URL.revokeObjectURL(urlToRevoke); } catch(_) {} }, 30000);
+    closeCsvExportDialog();
+    return;
+  }
+  pending.file.text().then(async text => {
+    if(navigator.clipboard?.writeText){
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    closeCsvExportDialog();
+    toast('CSV copied to clipboard');
+  }).catch(() => toast('Could not copy CSV', true));
+}
+async function exportCsv(url, fallbackFilename, triggerEl=null){
+  if(!isIOS()){
+    window.location.href = url;
+    return;
+  }
+  if(triggerEl?.disabled) return;
+  if(triggerEl) triggerEl.disabled = true;
+  try{
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if(!res.ok){
+      const body = await res.json().catch(()=>({}));
+      throw new Error(body.detail || `Download failed (${res.status})`);
+    }
+    const filename = parseExportFilename(res.headers.get('content-disposition'), fallbackFilename);
+    const blob = await res.blob();
+    const file = new File([blob], filename, { type: 'text/csv' });
+    const canShare = !!(navigator.share && navigator.canShare && (() => {
+      try { return navigator.canShare({ files: [file] }); } catch(_) { return false; }
+    })());
+    if(canShare){
+      try{
+        await navigator.share({ files: [file] });
+        return;
+      }catch(err){
+        if(err?.name === 'AbortError') return;
+        const retryShare = err?.name === 'NotAllowedError' || err?.name === 'InvalidStateError';
+        openCsvExportDialog(file, filename, retryShare);
+        return;
+      }
+    }
+    openCsvExportDialog(file, filename, false);
+  }catch(err){
+    toast(err?.message || 'Could not download CSV', true);
+  }finally{
+    if(triggerEl) triggerEl.disabled = false;
+  }
+}
+
 function bindEvents(){
   bindAssetLogoImages();
   bindChartScrub();
@@ -2583,12 +2706,21 @@ function bindEvents(){
 
   $('tax-period').addEventListener('change',e=>{$('tax-custom').classList.toggle('hidden',e.target.value!=='custom');loadTax();});
   for(const id of ['tax-mode','tax-start','tax-end'])$(id).addEventListener('change',loadTax);
-  $('tax-export').addEventListener('click',()=>{const [start,end]=taxDates();window.location.href=`/api/export/tax?start=${start}&end=${end}&mode=${$('tax-mode').value}`;});
+  $('tax-export').addEventListener('click',()=>{const [start,end]=taxDates();const mode=$('tax-mode').value;exportCsv(`/api/export/tax?start=${start}&end=${end}&mode=${mode}`,`realized_pl_${start}_${end}_${mode}.csv`,$('tax-export'));});
   $('base-select').addEventListener('change',changeBase);
-  $('file-export').addEventListener('click',()=>{window.location.href='/api/export/trades';});
+  $('file-export').addEventListener('click',()=>exportCsv('/api/export/trades','portfolio_trades.csv',$('file-export')));
   $('file-import').addEventListener('change',importFile);
-  $('cash-file-export').addEventListener('click',()=>{window.location.href='/api/export/cash';});
+  $('cash-file-export').addEventListener('click',()=>exportCsv('/api/export/cash','cash_txns.csv',$('cash-file-export')));
   $('cash-file-import').addEventListener('change',importCashFile);
+  $('csv-export-save')?.addEventListener('click',triggerCsvExportSave);
+  $('csv-export-cancel')?.addEventListener('click',closeCsvExportDialog);
+  $('close-csv-export')?.addEventListener('click',closeCsvExportDialog);
+  $('csv-export-dialog')?.addEventListener('click',e=>{if(e.target===$('csv-export-dialog'))closeCsvExportDialog();});
+  $('csv-export-dialog')?.addEventListener('close',()=>{
+    const pending=state.pendingCsvExport;
+    state.pendingCsvExport=null;
+    if(pending?.blobUrl){try{URL.revokeObjectURL(pending.blobUrl);}catch(_){}}
+  });
   $('logout-btn').addEventListener('click',async()=>{
     try{
       await api('/api/logout',{method:'POST'});
