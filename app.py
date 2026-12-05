@@ -2,7 +2,7 @@
 from __future__ import annotations
 import csv
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 import hashlib, base64, hmac, logging, os, re, secrets, threading, time
@@ -139,10 +139,14 @@ class CashData:
     computed: pd.DataFrame | None = None
     summary_state: cash_engine.CashSummaryState | None = None
     cash_hash_bytes: bytes | None = None
+    _computed_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def get_computed(self) -> pd.DataFrame:
         if self.computed is None:
-            self.computed = cash_engine.recompute_average_cost(self.df)
+            # Bootstrap and history can share the same cold cash ledger.
+            with self._computed_lock:
+                if self.computed is None:
+                    self.computed = cash_engine.recompute_average_cost(self.df)
         return self.computed
 
     def get_summary_state(self) -> cash_engine.CashSummaryState:
@@ -343,7 +347,11 @@ def load_user_states(
     *,
     name_out: list[str | None] | None = None,
 ) -> tuple[PortfolioMeta, Ledger, CashMeta, CashData]:
-    """Fetch both portfolio & cash metadata (and optionally User.name) in ONE SQL query, skipping CSV downloads on RAM hits."""
+    """Load both ledgers with one metadata query and release the read session.
+
+    CSVs are fetched only on cache misses. The caller can safely do market I/O
+    with the returned data without holding a database connection.
+    """
     cols = [
         Portfolio.base_currency,
         Portfolio.version,
@@ -366,6 +374,7 @@ def load_user_states(
             name_out.append(db.scalar(select(User.name).where(User.key == user)))
         p_meta, ledger = load_portfolio_state(user, db)
         c_meta, cash_data = load_cash_state(user, db)
+        db.close()
         return p_meta, ledger, c_meta, cash_data
 
     if name_out is not None:
@@ -411,23 +420,20 @@ def load_user_states(
             ).first()
             p_csv = (csv_row[0] or '') if csv_row else ''
             c_csv = (csv_row[1] or '') if csv_row else ''
+        elif p_leader:
+            p_csv = db.scalar(select(Portfolio.csv_text).where(Portfolio.user_key == user)) or ''
+        elif c_leader:
+            c_csv = db.scalar(select(CashLedger.csv_text).where(CashLedger.user_key == user)) or ''
+        # Return the connection before parsing CSVs or waiting on another request.
+        db.close()
+        if p_leader:
             p_hit = Ledger(engine.read_trades(p_csv))
             _store_ledger(user, p_csv, p_hit, version=p_ver, updated_at=p_upd)
             p_pending.set_result(p_hit)
+        if c_leader:
             c_hit = CashData(cash_engine.read_cash_txns(c_csv))
             _store_cash(user, c_csv, c_hit, version=c_ver, updated_at=c_upd)
             c_pending.set_result(c_hit)
-        else:
-            if p_leader:
-                p_csv = db.scalar(select(Portfolio.csv_text).where(Portfolio.user_key == user)) or ''
-                p_hit = Ledger(engine.read_trades(p_csv))
-                _store_ledger(user, p_csv, p_hit, version=p_ver, updated_at=p_upd)
-                p_pending.set_result(p_hit)
-            if c_leader:
-                c_csv = db.scalar(select(CashLedger.csv_text).where(CashLedger.user_key == user)) or ''
-                c_hit = CashData(cash_engine.read_cash_txns(c_csv))
-                _store_cash(user, c_csv, c_hit, version=c_ver, updated_at=c_upd)
-                c_pending.set_result(c_hit)
     except BaseException as exc:
         if p_leader and p_pending is not None and not p_pending.done():
             p_pending.set_exception(exc)
@@ -507,19 +513,19 @@ def me(
         with market.foreground_request():
             name_box: list[str | None] = []
             p_meta, ledger, c_meta, cash_data = load_user_states(user, db, name_out=name_box)
-            db.close()
             name = name_box[0] if name_box else None
             dash = dashboard_payload(p_meta, ledger, c_meta, cash_data)
             _, has_nse = ledger.get_inv_hash()
             background_tasks.add_task(market.warm_quote_providers, has_nse)
-            return {
+            # These payloads already contain JSON-native values.
+            return JSONResponse({
                 'authenticated': True,
                 'name': name if name else user.rsplit(':', 1)[-1],
                 'google': user.startswith('google:'),
                 'base_currency': p_meta.base_currency,
                 'google_enabled': google_enabled,
                 'dashboard': dash,
-            }
+            })
     row = db.execute(
         select(User.name, Portfolio.base_currency)
         .select_from(User)
@@ -752,11 +758,10 @@ def dashboard(
 ):
     with market.foreground_request():
         p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-        db.close()
         payload = dashboard_payload(p_meta, ledger, c_meta, cash_data)
         _, has_nse = ledger.get_inv_hash()
         background_tasks.add_task(market.warm_quote_providers, has_nse)
-        return payload
+        return JSONResponse(payload)
 
 
 @app.get('/api/history')
@@ -771,7 +776,6 @@ def history(
         raise HTTPException(400, 'Unsupported history mode')
     with market.foreground_request():
         p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-        db.close()
         d = ledger.trades
         cdf = cash_data.df
         inv_hash, has_nse = ledger.get_inv_hash()
@@ -795,14 +799,15 @@ def history(
                     d, cdf, p_meta.base_currency,
                     inv_hash_bytes=inv_hash, cash_hash_bytes=cash_hash, cash_computed=cash_comp,
                 )
-            return {**result, 'history_revision': revision, 'mode': mode}
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+        return JSONResponse({**result, 'history_revision': revision, 'mode': mode})
 
 
 @app.get('/api/trades')
 def trades(user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     _, ledger = load_portfolio_state(user, db)
+    db.close()
     d = ledger.trades
     if d.empty:
         return {'rows': []}
@@ -810,7 +815,7 @@ def trades(user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     cols = engine.INPUT_COLS + ['trade_id']
     formatted = d_sorted[cols].copy()
     formatted['trade_date'] = formatted['trade_date'].dt.strftime('%Y-%m-%d %H:%M')
-    return {'rows': formatted.to_dict('records')}
+    return JSONResponse({'rows': formatted.to_dict('records')})
 
 
 class TradeInput(BaseModel):
@@ -930,6 +935,7 @@ def remove_trade(trade_id: str, request: Request, user: str = Depends(session_us
 @app.get('/api/cash/transactions')
 def list_cash_txns(user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     _, cash_data = load_cash_state(user, db)
+    db.close()
     if cash_data.df.empty:
         return {'rows': []}
     computed = cash_data.get_computed().iloc[::-1]
@@ -961,7 +967,7 @@ def list_cash_txns(user: str = Depends(session_user), db: DBSession = Depends(db
             ids, dates, ccys, types, f_amts, fxs, fees, memos, b_amts, r_pls
         )
     ]
-    return {'rows': out}
+    return JSONResponse({'rows': out})
 
 
 @app.post('/api/cash/transactions')
@@ -1033,9 +1039,9 @@ def export_cash(user: str = Depends(session_user), db: DBSession = Depends(db_de
 
 
 @app.post('/api/cash/import')
-async def import_cash(request: Request, file: UploadFile = File(...), user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
+def import_cash(request: Request, file: UploadFile = File(...), user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     _check_origin(request)
-    raw = await file.read(6_000_001)
+    raw = file.file.read(6_000_001)
     if len(raw) > 6_000_000:
         raise HTTPException(413, 'CSV limit is 6 MB')
     try:
@@ -1089,7 +1095,6 @@ def tax(
     if start > end:
         raise HTTPException(400, 'Start must precede end')
     p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-    db.close()
     try:
         return _combined_tax_report(p_meta, c_meta, mode, start, end, ledger=ledger, cash_data=cash_data)
     except ValueError as e:
@@ -1099,7 +1104,6 @@ def tax(
 @app.get('/api/export/tax')
 def tax_export(start: date, end: date, mode: str = 'base', user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-    db.close()
     report = _combined_tax_report(p_meta, c_meta, mode, start, end, ledger=ledger, cash_data=cash_data)
     output = StringIO()
     fieldnames = ['asset', 'quantity_sold', 'buy_value', 'sell_value', 'realized', 'currency']
@@ -1129,9 +1133,9 @@ def export(user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
 
 
 @app.post('/api/import')
-async def do_import(request: Request, file: UploadFile = File(...), user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
+def do_import(request: Request, file: UploadFile = File(...), user: str = Depends(session_user), db: DBSession = Depends(db_dep)):
     _check_origin(request)
-    raw = await file.read(6_000_001)
+    raw = file.file.read(6_000_001)
     if len(raw) > 6_000_000:
         raise HTTPException(413, 'CSV limit is 6 MB')
     try:
@@ -1200,7 +1204,6 @@ def refresh(
     t0 = time.perf_counter()
     with market.foreground_request():
         p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
-        db.close()
         t_db = time.perf_counter()
         inv_state = ledger.get_summary_state()
         tickers = inv_state.open_tickers

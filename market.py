@@ -30,6 +30,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as Futur
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, time as daytime
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -185,20 +186,22 @@ def _read_cached(keys: list[str]) -> dict[str, _CacheRecord]:
                 missing.append(key)
     if missing:
         with Session() as db:
-            records = db.scalars(select(MarketCache).where(MarketCache.cache_key.in_(missing))).all()
-            for item in records:
-                try:
-                    fetched = item.fetched_at
-                    if fetched.tzinfo is None:
-                        fetched = fetched.replace(tzinfo=timezone.utc)
-                    record = _CacheRecord(date.fromisoformat(item.start_date),
-                                          date.fromisoformat(item.end_date), fetched,
-                                          json.loads(item.csv_text))
-                    if not isinstance(record.values, dict):
-                        continue
-                    found[item.cache_key] = record
-                except (ValueError, TypeError, AttributeError, json.JSONDecodeError):
+            records = db.execute(
+                select(MarketCache.cache_key, MarketCache.start_date, MarketCache.end_date,
+                       MarketCache.fetched_at, MarketCache.csv_text)
+                .where(MarketCache.cache_key.in_(missing))
+            ).all()
+        for key, start, end, fetched, payload in records:
+            try:
+                if fetched.tzinfo is None:
+                    fetched = fetched.replace(tzinfo=timezone.utc)
+                record = _CacheRecord(date.fromisoformat(start), date.fromisoformat(end),
+                                      fetched, json.loads(payload))
+                if not isinstance(record.values, dict):
                     continue
+                found[key] = record
+            except (ValueError, TypeError, AttributeError):
+                continue
         today = date.today()
         with _cache_lock:
             for key in missing:
@@ -277,6 +280,12 @@ def _write_cached_async(rows: dict[str, _CacheRecord]) -> None:
     _bg_pool.submit(_persist)
 
 
+@lru_cache(maxsize=8192)
+def _iso_day_ordinal(day: str) -> int:
+    # Daily series for different tickers and currencies share most of their dates.
+    return date.fromisoformat(day).toordinal()
+
+
 def _record_ord_arrays(record: _CacheRecord | None) -> tuple[np.ndarray, np.ndarray]:
     """Return sorted (ordinal_days, float_values) arrays cached on _CacheRecord."""
     if record is None or not record.values:
@@ -284,9 +293,9 @@ def _record_ord_arrays(record: _CacheRecord | None) -> tuple[np.ndarray, np.ndar
     cached = record._ord_cache
     if cached is not None:
         return cached
-    items = sorted(record.values.items())
-    ords = np.fromiter((date.fromisoformat(k).toordinal() for k, _ in items), dtype=np.int32, count=len(items))
-    vals = np.fromiter((float(v) for _, v in items), dtype=np.float64, count=len(items))
+    days = sorted(record.values)
+    ords = np.fromiter(map(_iso_day_ordinal, days), dtype=np.int32, count=len(days))
+    vals = np.fromiter((float(record.values[day]) for day in days), dtype=np.float64, count=len(days))
     pair = (ords, vals)
     record._ord_cache = pair
     return pair
