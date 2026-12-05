@@ -1,7 +1,9 @@
 """Portfolio Track — FastAPI server for the integrated Investments & Cash tracker."""
 from __future__ import annotations
+import asyncio
 import csv
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
@@ -51,11 +53,19 @@ app.mount('/static', CachedStaticFiles(directory=str(BASE / 'static')), name='st
 
 
 @app.on_event('startup')
-def startup():
+async def startup():
     if os.getenv('APP_ENV') == 'production' and SESSION_SECRET.startswith('local-dev-only'):
         raise RuntimeError('Production requires a strong SESSION_SECRET environment variable')
     init_db()
     market.keep_providers_warm()
+    app.state.quote_prefetch = asyncio.create_task(market.prefetch_active_quotes())
+
+
+@app.on_event('shutdown')
+async def shutdown():
+    app.state.quote_prefetch.cancel()
+    with suppress(asyncio.CancelledError):
+        await app.state.quote_prefetch
 
 
 def session_user(request: Request) -> str:
@@ -515,8 +525,7 @@ def me(
             p_meta, ledger, c_meta, cash_data = load_user_states(user, db, name_out=name_box)
             name = name_box[0] if name_box else None
             dash = dashboard_payload(p_meta, ledger, c_meta, cash_data)
-            _, has_nse = ledger.get_inv_hash()
-            background_tasks.add_task(market.warm_quote_providers, has_nse)
+            background_tasks.add_task(warm_dashboard_quotes, user, ledger, cash_data, p_meta.base_currency)
             # These payloads already contain JSON-native values.
             return JSONResponse({
                 'authenticated': True,
@@ -649,6 +658,14 @@ def _open_currencies(inv_state: engine.SummaryState, cash_state: cash_engine.Cas
     return list(dict.fromkeys(c for c in (*inv_state.open_currencies, *cash_state.open_currencies) if c))
 
 
+def warm_dashboard_quotes(user: str, ledger: Ledger, cash_data: CashData, base: str) -> None:
+    _, has_nse = ledger.get_inv_hash()
+    market.warm_quote_providers(has_nse)
+    inv_state = ledger.get_summary_state()
+    ccys = _open_currencies(inv_state, cash_data.get_summary_state())
+    market.watch_refresh_quotes(user, inv_state.open_tickers, ccys, base)
+
+
 def dashboard_payload(
     p: Portfolio | PortfolioMeta,
     ledger: Ledger,
@@ -759,8 +776,7 @@ def dashboard(
     with market.foreground_request():
         p_meta, ledger, c_meta, cash_data = load_user_states(user, db)
         payload = dashboard_payload(p_meta, ledger, c_meta, cash_data)
-        _, has_nse = ledger.get_inv_hash()
-        background_tasks.add_task(market.warm_quote_providers, has_nse)
+        background_tasks.add_task(warm_dashboard_quotes, user, ledger, cash_data, p_meta.base_currency)
         return JSONResponse(payload)
 
 
@@ -1208,10 +1224,15 @@ def refresh(
         inv_state = ledger.get_summary_state()
         tickers = inv_state.open_tickers
         ccys = _open_currencies(inv_state, cash_data.get_summary_state()) if include_dashboard else []
-        quotes, errors, preloaded_fx = (
-            market.get_refresh_quotes_and_fx(list(tickers), ccys, p_meta.base_currency)
-            if (tickers or ccys) else ({}, {}, None)
-        )
+        prefetch, quote_path = (None, 'direct')
+        if include_dashboard:
+            prefetch, quote_path = market.reuse_prefetched_quotes(user, tickers, ccys, p_meta.base_currency)
+        if prefetch is not None:
+            quotes, errors, preloaded_fx = prefetch
+        elif tickers or ccys:
+            quotes, errors, preloaded_fx = market.get_refresh_quotes_and_fx(list(tickers), ccys, p_meta.base_currency)
+        else:
+            quotes, errors, preloaded_fx = {}, {}, None
         t_quotes = time.perf_counter()
         reply = {
             'updated': len(quotes),
@@ -1274,7 +1295,8 @@ def refresh(
     total_ms = (t_end - t0) * 1000
     response.headers['Server-Timing'] = (
         f'db;dur={db_ms:.1f}, quotes;dur={quotes_ms:.1f}, save;dur={save_ms:.1f}, '
-        f'fx_wait;dur={fx_wait_ms:.1f}, dash;dur={dash_ms:.1f}, total;dur={total_ms:.1f}'
+        f'fx_wait;dur={fx_wait_ms:.1f}, dash;dur={dash_ms:.1f}, total;dur={total_ms:.1f}, '
+        f'quote_path;desc="{quote_path}"'
     )
     _LOG.info(
         'api.refresh total=%.2fs db=%.0fms quotes=%.0fms save=%.0fms fx_wait=%.0fms dash=%.0fms updated=%d/%d',

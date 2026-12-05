@@ -34,6 +34,8 @@ Production requires a persistent database and a strong `SESSION_SECRET`. To gene
 
 Price refresh reuses the active symbols from the dashboard. On a direct refresh, the existing FIFO matcher identifies open positions. Successful quotes are applied together, while unavailable quotes keep their stored prices. An unchanged quote batch skips the portfolio write. The interface receives the refreshed dashboard in the same response. A concurrent portfolio edit takes precedence over an in-flight refresh.
 
+The server prefetches quotes and spot FX for recently active dashboards. A completed fetch can serve a refresh within the configured cache lifetime, 30 seconds by default. Prefetching stops after 10 minutes without a dashboard request or refresh. Set `QUOTE_PREFETCH_ACTIVE_SECONDS=0` to disable the extra provider requests. The refresh response's `Server-Timing` header reports `quote_path` as `prefetched`, `joined`, or `direct`.
+
 History accumulates quantity on trade dates, carries it onto the requested daily calendar, and aligns quote and FX series by column. Overlapping requests can share provider connections and identical in-flight downloads. Concurrent requests for the same account, chart inputs and range share one calculation. A five-minute chart cache is keyed by valuation inputs, base currency, day and the relevant official NSE close. A latest-price-only update can reuse the daily history. The first request for uncached market data still depends on provider latency.
 
 ### Accounting and prices

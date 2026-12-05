@@ -15,6 +15,7 @@ Optimizations:
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import math
@@ -51,6 +52,9 @@ _NSE_EOD_RACE_BUDGET = max(0.3, min(4.0, float(os.getenv('NSE_EOD_WAIT_SECONDS',
 _QUOTE_TTL = max(0, int(os.getenv('QUOTE_CACHE_SECONDS', '30')))
 _QUOTE_BATCH_HEAD_START = 0.2
 _SPOT_FX_TTL = max(0, int(os.getenv('SPOT_FX_CACHE_SECONDS', '300')))
+_QUOTE_PREFETCH_ACTIVE_SECONDS = max(0, int(os.getenv('QUOTE_PREFETCH_ACTIVE_SECONDS', '600')))
+_QUOTE_PREFETCH_MIN_INTERVAL = 15.0
+_QUOTE_PREFETCH_MAX_PORTFOLIOS = 8
 _LOCAL_ROW_TTL = 21600.0  # 6h RAM cache; provider freshness is enforced by entry.fetched vs refresh_hours.
 _NSE_COOLDOWN = max(60, int(os.getenv('NSE_COOLDOWN_SECONDS', '1800')))
 _MAX_WORKERS = max(8, min(24, int(os.getenv('MARKET_FETCH_WORKERS', '12'))))
@@ -66,11 +70,34 @@ class _CacheRecord:
     values: dict
     _ord_cache: tuple[np.ndarray, np.ndarray] | None = None
 
+
+_RefreshQuotes = tuple[dict, dict, tuple[dict[str, float], list[str]] | None]
+_QuoteRequest = tuple[tuple[str, ...], tuple[str, ...], str]
+
+
+@dataclass(frozen=True)
+class _QuoteSnapshot:
+    live: bool
+    expires_at: float
+    result: _RefreshQuotes
+
+
+@dataclass
+class _QuotePrefetch:
+    key: _QuoteRequest
+    active_until: float
+    next_at: float
+    cached: _QuoteSnapshot | None = None
+    pending: tuple[bool, Future[_QuoteSnapshot | None]] | None = None
+
+
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 _DAY_NS = 86_400_000_000_000
 _cache_lock = threading.RLock()
 _local_rows: OrderedDict[str, tuple[float, _CacheRecord | None]] = OrderedDict()
 _quote_rows: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_quote_prefetches: OrderedDict[str, _QuotePrefetch] = OrderedDict()
+_next_quote_prefetch = 0.0
 _spot_fx_rows: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
 _chart_rows: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 _fifo_bundle_cache: OrderedDict[str, object] = OrderedDict()
@@ -1030,7 +1057,8 @@ def _get_latest_prices_impl(
     *,
     currencies: list[str] | None = None,
     base: str = '',
-) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
+    prefetch: bool = False,
+) -> _RefreshQuotes:
     """Fetch stock quotes and optionally resolve FX from the shared batches."""
     names = list(dict.fromkeys(t.strip() for t in tickers if t and t.strip()))
     extra_syms = _fx_candidate_symbols(currencies, base) if currencies else []
@@ -1042,7 +1070,7 @@ def _get_latest_prices_impl(
     with _cache_lock:
         for ticker in names:
             cached = _quote_rows.get(mode + ':' + ticker)
-            if cached and cached[0] > now:
+            if not prefetch and cached and cached[0] > now:
                 quotes[ticker] = dict(cached[1])
             else:
                 missing.append(ticker)
@@ -1148,7 +1176,7 @@ def _get_latest_prices_impl(
         if currencies and (to_fetch or report is not None):
             # The batches have supplied all their FX data. Any remaining FX work
             # can run on its own pool while we await individual stock quotes.
-            fx_future = _coord_pool.submit(spot_rates, currencies, base, force=True, preloaded_quotes=extra_hits)
+            fx_future = _coord_pool.submit(spot_rates, currencies, base, force=not prefetch, preloaded_quotes=extra_hits)
         if to_fetch:
             futures = {}
             for ticker in to_fetch:
@@ -1192,7 +1220,7 @@ def _get_latest_prices_impl(
     if fx_future is not None:
         fx_result = fx_future.result()
     elif currencies:
-        fx_result = spot_rates(currencies, base, force=True, preloaded_quotes=extra_hits)
+        fx_result = spot_rates(currencies, base, force=not prefetch, preloaded_quotes=extra_hits)
     return quotes, errors, fx_result
 
 
@@ -1206,9 +1234,134 @@ def get_refresh_quotes_and_fx(
     tickers: list[str],
     currencies: list[str],
     base: str,
-) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
+) -> _RefreshQuotes:
     """Fetch latest stock quotes + live intraday spot FX in a single shared Yahoo batch call."""
     return _get_latest_prices_impl(tickers, currencies=currencies, base=base)
+
+
+def _quote_prefetch_ttl(currencies: tuple[str, ...]) -> int:
+    return min(_QUOTE_TTL, _SPOT_FX_TTL) if currencies else _QUOTE_TTL
+
+
+def _quote_prefetch_key(tickers: tuple[str, ...], currencies: list[str], base: str) -> _QuoteRequest | None:
+    if not _QUOTE_PREFETCH_ACTIVE_SECONDS:
+        return None
+    symbols = tuple(dict.fromkeys(tickers))
+    ccys = tuple(dict.fromkeys(currencies))
+    if (not (symbols or ccys) or len(symbols) > 100 or len(ccys) > 12
+            or _quote_prefetch_ttl(ccys) <= _QUOTE_PREFETCH_MIN_INTERVAL):
+        return None
+    return symbols, ccys, base
+
+
+def _watch_quote_request(user: str, key: _QuoteRequest | None, now: float) -> _QuotePrefetch | None:
+    """Renew a quote subscription. Caller holds the cache lock."""
+    if key is None:
+        _quote_prefetches.pop(user, None)
+        return None
+    watch = _quote_prefetches.get(user)
+    if watch is None or watch.key != key or watch.active_until <= now:
+        watch = _QuotePrefetch(key, now + _QUOTE_PREFETCH_ACTIVE_SECONDS, now)
+        _quote_prefetches[user] = watch
+    else:
+        watch.active_until = now + _QUOTE_PREFETCH_ACTIVE_SECONDS
+    _quote_prefetches.move_to_end(user)
+    while len(_quote_prefetches) > _QUOTE_PREFETCH_MAX_PORTFOLIOS:
+        _quote_prefetches.popitem(last=False)
+    return watch
+
+
+def watch_refresh_quotes(user: str, tickers: tuple[str, ...], currencies: list[str], base: str) -> None:
+    key = _quote_prefetch_key(tickers, currencies, base)
+    with _cache_lock:
+        _watch_quote_request(user, key, time.monotonic())
+
+
+def _consume_quote_snapshot(watch: _QuotePrefetch, snapshot: _QuoteSnapshot) -> _RefreshQuotes:
+    """Return a result under the cache lock, allowing a prompt retry of partial results."""
+    _, errors, fx = snapshot.result
+    if watch.cached is snapshot and (errors or (fx is not None and fx[1])):
+        watch.cached = None
+    return snapshot.result
+
+
+def reuse_prefetched_quotes(user: str, tickers: tuple[str, ...], currencies: list[str],
+                            base: str) -> tuple[_RefreshQuotes | None, str]:
+    """Use a fresh completed quote run, or join one already fetching this set."""
+    key = _quote_prefetch_key(tickers, currencies, base)
+    live = _nse_trading_window()
+    with _cache_lock:
+        now = time.monotonic()
+        watch = _watch_quote_request(user, key, now)
+        if watch is None:
+            return None, 'direct'
+        cached = watch.cached
+        if cached is not None and cached.live == live and cached.expires_at > now:
+            return _consume_quote_snapshot(watch, cached), 'prefetched'
+        pending = watch.pending
+    if pending is not None and pending[0] == live:
+        completed = pending[1].result()
+        if completed is not None and _nse_trading_window() == live:
+            with _cache_lock:
+                if completed.expires_at > time.monotonic():
+                    return _consume_quote_snapshot(watch, completed), 'joined'
+    return None, 'direct'
+
+
+def _prefetch_quotes(watch: _QuotePrefetch, live: bool,
+                     pending: Future[_QuoteSnapshot | None], started: float) -> None:
+    tickers, currencies, base = watch.key
+    ttl = _quote_prefetch_ttl(currencies)
+    result = None
+    usable = healthy = False
+    try:
+        result = _get_latest_prices_impl(list(tickers), currencies=list(currencies), base=base, prefetch=True)
+        quotes, _, fx = result
+        usable = bool(quotes) if tickers else bool(fx and fx[0])
+        healthy = usable and len(quotes) * 2 >= len(tickers)
+    except Exception:
+        _LOG.exception('Background refresh quote fetch failed')
+    finally:
+        with _cache_lock:
+            now = time.monotonic()
+            expires = started + ttl
+            completed = _QuoteSnapshot(live, expires, result) if result is not None and now < expires else None
+            if usable and completed is not None:
+                watch.cached = completed
+            if healthy:
+                interval = max(_QUOTE_PREFETCH_MIN_INTERVAL, ttl * 2 / 3)
+                watch.next_at = max(now, started + interval)
+            else:
+                watch.next_at = now + 60.0
+            watch.pending = None
+            pending.set_result(completed)
+
+
+async def prefetch_active_quotes() -> None:
+    """Run at most one background market fetch at a time for recently used sets."""
+    global _next_quote_prefetch
+    if not _QUOTE_PREFETCH_ACTIVE_SECONDS:
+        return
+    while True:
+        await asyncio.sleep(1)
+        with _fg_lock:
+            if _fg_active:
+                continue
+        now = time.monotonic()
+        if now < _next_quote_prefetch:
+            continue
+        with _cache_lock:
+            for user, watch in list(_quote_prefetches.items()):
+                if watch.active_until <= now:
+                    del _quote_prefetches[user]
+            watch = min(_quote_prefetches.values(), key=lambda entry: entry.next_at, default=None)
+            if watch is None or watch.next_at > now:
+                continue
+            live = _nse_trading_window()
+            pending = Future()
+            watch.pending = (live, pending)
+            _next_quote_prefetch = now + _QUOTE_PREFETCH_MIN_INTERVAL
+        await asyncio.to_thread(_prefetch_quotes, watch, live, pending, now)
 
 
 def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
