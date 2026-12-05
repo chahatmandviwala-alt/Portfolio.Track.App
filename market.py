@@ -49,6 +49,7 @@ _NSE_OFFICIAL_CLOSE = os.getenv('NSE_OFFICIAL_CLOSE', '1').strip().lower() not i
 _NSE_EOD_COOLDOWN = max(120, int(os.getenv('NSE_EOD_COOLDOWN_SECONDS', '3600')))
 _NSE_EOD_RACE_BUDGET = max(0.3, min(4.0, float(os.getenv('NSE_EOD_WAIT_SECONDS', '0.9'))))
 _QUOTE_TTL = max(0, int(os.getenv('QUOTE_CACHE_SECONDS', '30')))
+_QUOTE_BATCH_HEAD_START = 0.2
 _SPOT_FX_TTL = max(0, int(os.getenv('SPOT_FX_CACHE_SECONDS', '300')))
 _LOCAL_ROW_TTL = 21600.0  # 6h RAM cache; provider freshness is enforced by entry.fetched vs refresh_hours.
 _NSE_COOLDOWN = max(60, int(os.getenv('NSE_COOLDOWN_SECONDS', '1800')))
@@ -442,7 +443,12 @@ def _get_yahoo_crumb(min_remaining: float = 0.0) -> tuple[str, dict] | None:
     """Acquire and cache a Yahoo Finance session cookie + crumb for batch v7 quotes."""
     global _yahoo_crumb_state, _yahoo_crumb_block_until
     now = time.monotonic()
+    cached = _yahoo_crumb_state
+    if cached and cached[0] > now + min_remaining:
+        # A proactive renewal can hold the lock during outbound requests.
+        return cached[1], cached[2]
     with _yahoo_crumb_lock:
+        now = time.monotonic()
         if _yahoo_crumb_state and _yahoo_crumb_state[0] > now + min_remaining:
             return _yahoo_crumb_state[1], _yahoo_crumb_state[2]
         if now < _yahoo_crumb_block_until:
@@ -616,7 +622,7 @@ def _fetch_yahoo_spark_batch(tickers: list[str], *, pool: ThreadPoolExecutor | N
                 return {}
             if not isinstance(payload, dict):
                 return {}
-            for sym_raw, item in payload.items():
+            for sym_raw, item in _spark_quotes(payload):
                 if not isinstance(item, dict):
                     continue
                 ticker = canonical.get(str(sym_raw).strip().upper())
@@ -657,6 +663,29 @@ def _fetch_yahoo_spark_batch(tickers: list[str], *, pool: ThreadPoolExecutor | N
             except Exception:
                 pass
     return results
+
+
+def _spark_quotes(payload: dict):
+    """Read both symbol-keyed and enveloped Yahoo spark responses."""
+    envelope = payload.get('spark')
+    if not isinstance(envelope, dict):
+        yield from payload.items()
+        return
+    for item in envelope.get('result') or ():
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get('symbol') or '')
+        for series in item.get('response') or ():
+            if not isinstance(series, dict):
+                continue
+            meta = series.get('meta') or {}
+            if symbol.upper().endswith('.NS'):
+                if not isinstance(meta, dict) or str(meta.get('currency') or '').upper() != 'INR':
+                    continue
+            indicators = series.get('indicators') or {}
+            candles = indicators.get('quote') if isinstance(indicators, dict) else None
+            if isinstance(candles, list) and candles and isinstance(candles[0], dict):
+                yield symbol, {'close': candles[0].get('close'), 'timestamp': series.get('timestamp')}
 
 
 # Official NSE *closing* prices are different from the last traded price.
@@ -998,14 +1027,16 @@ def _fetch_yahoo_latest(ticker: str) -> dict:
 
 def _get_latest_prices_impl(
     tickers: list[str],
-    extra_batch_symbols: list[str] | None = None,
-) -> tuple[dict, dict, dict]:
-    """Fetch latest stock quotes, optionally piggybacking extra Yahoo symbols (e.g. FX pairs)
-    into the same single /v7/finance/quote batch HTTP request."""
+    *,
+    currencies: list[str] | None = None,
+    base: str = '',
+) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
+    """Fetch stock quotes and optionally resolve FX from the shared batches."""
     names = list(dict.fromkeys(t.strip() for t in tickers if t and t.strip()))
-    extra_syms = list(dict.fromkeys(s.strip() for s in (extra_batch_symbols or []) if s and s.strip()))
+    extra_syms = _fx_candidate_symbols(currencies, base) if currencies else []
     extra_set = set(extra_syms)
     quotes, errors, missing, extra_hits = {}, {}, [], {}
+    fx_future = None
     mode = 'live' if _nse_trading_window() else 'eod'
     now = time.monotonic()
     with _cache_lock:
@@ -1058,8 +1089,23 @@ def _get_latest_prices_impl(
                     batch_request.append(sym)
         now_m = time.monotonic()
         crumb_warm = bool(_yahoo_crumb_state and _yahoo_crumb_state[0] > now_m and now_m >= _v7_block_until)
-        if batch_request and crumb_warm:
-            batch_hits = _fetch_yahoo_batch(batch_request)
+        chart_futures = {}
+        if len(batch_request) >= 2 and crumb_warm:
+            funds = [t for t in to_fetch if not _PREFER_NSE and t.upper().startswith('0P')]
+            if funds:
+                # Most v7 batches complete quickly. On a slow one, start the exact
+                # chart fallback for funds while still giving v7 results priority.
+                batch = _coord_pool.submit(_fetch_yahoo_batch, batch_request)
+                try:
+                    batch_hits = batch.result(timeout=_QUOTE_BATCH_HEAD_START)
+                except FuturesTimeout:
+                    chart_futures = {
+                        t: _submit_io(('quote', mode, t), fetch, t, pool=_quote_pool)
+                        for t in funds[:6]
+                    }
+                    batch_hits = batch.result()
+            else:
+                batch_hits = _fetch_yahoo_batch(batch_request)
             stock_set = set(to_fetch)
             for sym, val in batch_hits.items():
                 if sym in stock_set:
@@ -1067,7 +1113,7 @@ def _get_latest_prices_impl(
                 if sym in extra_set:
                     extra_hits[sym] = val
             to_fetch = [t for t in to_fetch if t not in quotes]
-        elif batch_request and now_m >= _v7_block_until and now_m >= _yahoo_crumb_block_until:
+        elif batch_request and not crumb_warm and now_m >= _v7_block_until and now_m >= _yahoo_crumb_block_until:
             # Don't stall foreground refresh on cold fc.yahoo.com + getcrumb round-trips;
             # warm the crumb asynchronously while crumb-free Tier 2 serves this refresh immediately.
             warm_quote_providers(has_nse=False)
@@ -1078,12 +1124,10 @@ def _get_latest_prices_impl(
         spark_stocks = [t for t in to_fetch if not _PREFER_NSE and not t.upper().startswith('0P')]
         spark_req = list(dict.fromkeys(spark_stocks + rem_extra))
         if len(spark_req) >= 2:
-            early_chart = [t for t in to_fetch if t.upper().startswith('0P')]
             spark_fut = _coord_pool.submit(_fetch_yahoo_spark_batch, spark_req, pool=_quote_pool)
-            early_futs = {
-                _submit_io(('quote', mode, t), fetch, t, pool=_quote_pool): t
-                for t in early_chart
-            }
+            for ticker in to_fetch:
+                if ticker.upper().startswith('0P') and ticker not in chart_futures:
+                    chart_futures[ticker] = _submit_io(('quote', mode, ticker), fetch, ticker, pool=_quote_pool)
             spark_hits = spark_fut.result()
             stock_set = set(to_fetch)
             for sym, val in spark_hits.items():
@@ -1091,17 +1135,27 @@ def _get_latest_prices_impl(
                     quotes[sym] = val
                 if sym in extra_set:
                     extra_hits[sym] = val
-            for future in as_completed(early_futs):
-                ticker = early_futs[future]
-                try:
-                    quotes[ticker] = future.result()
-                except Exception as exc:
-                    errors[ticker] = str(exc)
-            handled = set(early_chart)
-            to_fetch = [t for t in to_fetch if t not in quotes and t not in handled]
+            to_fetch = [t for t in to_fetch if t not in quotes]
 
+        if report is not None and report.done():
+            # A ready official close will supersede any Yahoo fallback. Skip
+            # individual quote requests for symbols already covered by it.
+            official = _nse_official_quotes(indian, report, timeout=0.0)
+            quotes.update(official)
+            to_fetch = [t for t in to_fetch if t not in official]
+            report = None
+
+        if currencies and (to_fetch or report is not None):
+            # The batches have supplied all their FX data. Any remaining FX work
+            # can run on its own pool while we await individual stock quotes.
+            fx_future = _coord_pool.submit(spot_rates, currencies, base, force=True, preloaded_quotes=extra_hits)
         if to_fetch:
-            futures = {_submit_io(('quote', mode, t), fetch, t, pool=_quote_pool): t for t in to_fetch}
+            futures = {}
+            for ticker in to_fetch:
+                future = chart_futures.get(ticker)
+                if future is None:
+                    future = _submit_io(('quote', mode, ticker), fetch, ticker, pool=_quote_pool)
+                futures[future] = ticker
             for future in as_completed(futures):
                 ticker = futures[future]
                 try:
@@ -1134,7 +1188,12 @@ def _get_latest_prices_impl(
         if missing:
             _LOG.info('market.quote_refresh seconds=%.2f requested=%d errors=%d cache_hits=%d',
                       time.perf_counter()-begin, len(names), len(errors), len(names)-len(missing))
-    return quotes, errors, extra_hits
+    fx_result = None
+    if fx_future is not None:
+        fx_result = fx_future.result()
+    elif currencies:
+        fx_result = spot_rates(currencies, base, force=True, preloaded_quotes=extra_hits)
+    return quotes, errors, fx_result
 
 
 def get_latest_prices(tickers: list[str]) -> tuple[dict, dict]:
@@ -1149,13 +1208,7 @@ def get_refresh_quotes_and_fx(
     base: str,
 ) -> tuple[dict, dict, tuple[dict[str, float], list[str]] | None]:
     """Fetch latest stock quotes + live intraday spot FX in a single shared Yahoo batch call."""
-    fx_syms = _fx_candidate_symbols(currencies, base) if currencies else []
-    quotes, errors, fx_quotes = _get_latest_prices_impl(tickers, extra_batch_symbols=fx_syms)
-    fx_result = (
-        spot_rates(currencies, base, force=True, preloaded_quotes=fx_quotes)
-        if currencies else None
-    )
-    return quotes, errors, fx_result
+    return _get_latest_prices_impl(tickers, currencies=currencies, base=base)
 
 
 def warm_quote_providers(has_nse: bool = True, proactive: bool = False) -> None:
