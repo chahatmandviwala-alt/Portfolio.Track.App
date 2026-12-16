@@ -1,0 +1,42 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "portfolio-track-app",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "assets": {
+    "directory": "./static",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/auth/*",
+      "/health",
+      "/static/*",
+      "/sw.js"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "portfolio-track-db",
+      // Replace with your real database_id printed by `npx wrangler d1 create portfolio-track-db`
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    // Runs every 30 minutes on weekdays (UTC 03:00-21:30 covering India, Europe, and US markets)
+    // Uses 1 of 5 free-tier cron triggers and stays well within D1 & subrequest limits.
+    "crons": [
+      "*/30 3-21 * * 1-5"
+    ]
+  },
+  "vars": {
+    "APP_ENV": "production",
+    "NSE_OFFICIAL_CLOSE": "1",
+    "PRICE_SOURCE_PRIORITY": "yahoo",
+    "HISTORICAL_REFRESH_HOURS": "12",
+    "FX_REFRESH_HOURS": "12",
+    "QUOTE_CACHE_SECONDS": "30",
+    "SPOT_FX_CACHE_SECONDS": "300"
+  }
+}
