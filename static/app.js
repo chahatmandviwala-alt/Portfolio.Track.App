@@ -104,11 +104,116 @@ async function api(url,options={}){
   let res;
   try {res=await fetch(url,config);}catch(e){throw new Error('Unable to reach server. Check your connection.');}
   if(!res.ok){let d={};try{d=await res.json();}catch(_){};
-    if(res.status===401 && state.user){localStorage.removeItem('track-authed');state.user=null;showAuth();}
+    if(res.status===401 && state.user){localStorage.removeItem('track-authed');offlineStore.clearAll();state.user=null;showAuth();}
     throw new Error(typeof d.detail==='string'?d.detail:`Request failed (${res.status})`);
   }
   return res.status===204?{}:res.json();
 }
+
+// ─── Offline-First Snapshot Store (IndexedDB with localStorage fallback) ────
+const offlineStore = (() => {
+  const DB_NAME = 'track-offline-v1';
+  const STORE = 'snapshots';
+  const LS_PREFIX = 'track-snap:';
+  let dbPromise = null;
+
+  function openDb(){
+    if(dbPromise) return dbPromise;
+    if(typeof indexedDB === 'undefined') return Promise.resolve(null);
+    dbPromise = new Promise(resolve => {
+      try{
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if(!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      }catch(_){ resolve(null); }
+    });
+    return dbPromise;
+  }
+
+  async function get(key){
+    const db = await openDb();
+    if(db){
+      try{
+        const val = await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readonly');
+          const req = tx.objectStore(STORE).get(key);
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => reject(req.error);
+        });
+        if(val !== null) return val;
+      }catch(_){}
+    }
+    try{
+      const raw = localStorage.getItem(LS_PREFIX + key);
+      return raw ? JSON.parse(raw) : null;
+    }catch(_){ return null; }
+  }
+
+  async function set(key, value){
+    const db = await openDb();
+    if(db){
+      try{
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          tx.objectStore(STORE).put(value, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        return;
+      }catch(_){}
+    }
+    try{ localStorage.setItem(LS_PREFIX + key, JSON.stringify(value)); }catch(_){}
+  }
+
+  async function clearKeys(predicate){
+    const db = await openDb();
+    if(db){
+      try{
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE, 'readwrite');
+          const store = tx.objectStore(STORE);
+          const req = store.getAllKeys();
+          req.onsuccess = () => {
+            for(const k of (req.result || [])){
+              if(!predicate || predicate(String(k))) store.delete(k);
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }catch(_){}
+    }
+    try{
+      for(let i = localStorage.length - 1; i >= 0; i--){
+        const k = localStorage.key(i);
+        if(k && k.startsWith(LS_PREFIX)){
+          const shortKey = k.slice(LS_PREFIX.length);
+          if(!predicate || predicate(shortKey)) localStorage.removeItem(k);
+        }
+      }
+    }catch(_){}
+  }
+
+  function clearSwApiCache(){
+    try{ navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_API_CACHE' }); }catch(_){}
+  }
+
+  return {
+    get,
+    set,
+    clearData: () => { clearKeys(k => k !== 'account'); clearSwApiCache(); },
+    clearAll: () => { clearKeys(null); clearSwApiCache(); }
+  };
+})();
+function isOfflineError(err){
+  if(typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  return /Unable to reach server|Failed to fetch|NetworkError/i.test(String(err?.message || ''));
+}
+
 const EYE_OPEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_CLOSED_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18M9.8 6.3A11 11 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3.6 4.1M6 8.1A18 18 0 0 0 2 12s3.6 6 10 6c1.4 0 2.6-.3 3.7-.8"/><path d="M9 10a3 3 0 0 0 5 4"/></svg>';
 const SUN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -640,6 +745,9 @@ function logoSources(holding){
   const asset=String(holding.asset||'');
   const type=holding.type;
   const exactLocalLogo=localLogoForHolding(holding);
+  if(typeof navigator!=='undefined' && navigator.onLine===false){
+    return exactLocalLogo?[exactLocalLogo]:[];
+  }
   if(type==='Crypto'){
     const coin=cryptoLogoSymbol(holding);
     return coin?[
@@ -698,6 +806,7 @@ function normalizeCompanyName(name){
     .replace(/[^a-z0-9]/g,'');
 }
 async function findStockLogoByName(name,ticker){
+  if(typeof navigator!=='undefined' && navigator.onLine===false)return '';
   const query=String(name||'').trim().replace(/\s+(?:inc\.?|corp\.?|corporation|ltd\.?|plc|ab|\(publ\))\s*$/i,'').trim();
   if(query.length<2||query.length>80)return '';
   const key=query.toLowerCase()+'|'+String(ticker||'').toUpperCase();
@@ -1932,6 +2041,7 @@ function clearHistoryCache(modes=['investments','cash','nav']){
     state.historyRevisions[m] = null;
   }
   inFlightHistory.clear();
+  offlineStore.clearData();
 }
 
 function fetchHistorySpan(span, mode=state.dashboardMode){
@@ -1948,6 +2058,7 @@ function fetchHistorySpan(span, mode=state.dashboardMode){
         state.historyRevisions[mode] = data.history_revision;
       }
       state.history[mode][span] = data;
+      offlineStore.set(`history:${mode}:${span}`, data);
       return data;
     })
     .finally(()=>{ inFlightHistory.delete(inflightKey); });
@@ -1968,11 +2079,24 @@ async function loadRange(span, silent=false){
   document.querySelectorAll('[data-range]').forEach(el=>el.classList.toggle('selected',el.dataset.range===span));
   const cached = state.history[mode]?.[span];
   if(cached){renderChart(cached);return;}
+  const saved = await offlineStore.get(`history:${mode}:${span}`);
+  const expectedRev = state.historyRevisions[mode];
+  const savedUsable = !!(saved && (!expectedRev || !saved.history_revision || saved.history_revision === expectedRev || navigator.onLine === false));
+  if(savedUsable){
+    state.history[mode][span] = saved;
+    if(state.historyRange===span && state.dashboardMode===mode) renderChart(saved);
+    if(navigator.onLine === false) return;
+    silent = true;
+  }
   if(!silent){renderDevelopmentHeadline(null);$('history-loading').classList.remove('hidden');}
   try{
     const data=await fetchHistorySpan(span, mode);
-    if(state.historyRange===span && state.dashboardMode===mode) renderChart(data);
-  }catch(e){if(!silent)toast('Development history: '+e.message,true);}
+    if(state.historyRange===span && state.dashboardMode===mode){
+      if(!savedUsable || JSON.stringify(data) !== JSON.stringify(saved)) renderChart(data);
+    }
+  }catch(e){
+    if(!silent && !(savedUsable && isOfflineError(e))) toast('Development history: '+e.message,true);
+  }
   finally{if(state.historyRange===span && state.dashboardMode===mode)$('history-loading').classList.add('hidden');}
 }
 
@@ -1991,6 +2115,7 @@ function applyDashboardData(d, preloadedHistory=null, historyUnchanged=false, sk
   }
   if(baseChanged) inFlightHistory.clear();
   state.dashboard = d;
+  offlineStore.set('dashboard', d);
   renderDashboard();
   if(state.view === 'analytics') renderAnalytics();
   renderAccount();
@@ -2000,6 +2125,7 @@ function applyDashboardData(d, preloadedHistory=null, historyUnchanged=false, sk
     const targetSpan = preloadedHistory.range || state.historyRange;
     if(!state.history[targetMode]) state.history[targetMode] = {};
     state.history[targetMode][targetSpan] = preloadedHistory;
+    offlineStore.set(`history:${targetMode}:${targetSpan}`, preloadedHistory);
     if(state.view === 'home' && activeMode === targetMode && state.historyRange === targetSpan){
       $('history-loading').classList.add('hidden');
       renderChart(preloadedHistory);
@@ -2260,13 +2386,37 @@ async function loadHistoryData(){
 }
 
 async function loadTrades(){
-  try{const result=await api('/api/trades');state.trades=result.rows;renderHistoryList();}
-  catch(e){toast(e.message,true);}
+  const saved = await offlineStore.get('trades');
+  if(saved && Array.isArray(saved.rows) && !state.trades.length){
+    state.trades = saved.rows;
+    renderHistoryList();
+    if(navigator.onLine === false) return;
+  }
+  try{
+    const result=await api('/api/trades');
+    state.trades=result.rows;
+    offlineStore.set('trades', result);
+    renderHistoryList();
+  }catch(e){
+    if(!(saved && isOfflineError(e))) toast(e.message,true);
+  }
 }
 
 async function loadCashTxns(){
-  try{const result=await api('/api/cash/transactions');state.cashTxns=result.rows;renderHistoryList();}
-  catch(e){toast(e.message,true);}
+  const saved = await offlineStore.get('cash_txns');
+  if(saved && Array.isArray(saved.rows) && !state.cashTxns.length){
+    state.cashTxns = saved.rows;
+    renderHistoryList();
+    if(navigator.onLine === false) return;
+  }
+  try{
+    const result=await api('/api/cash/transactions');
+    state.cashTxns=result.rows;
+    offlineStore.set('cash_txns', result);
+    renderHistoryList();
+  }catch(e){
+    if(!(saved && isOfflineError(e))) toast(e.message,true);
+  }
 }
 
 function renderHistoryList(){
@@ -2398,10 +2548,17 @@ function taxDates(){const now=new Date(),end=todayISO();let start;
 }
 async function loadTax(){const [start,end]=taxDates();if(!start||!end)return;
   const mode=$('tax-mode').value;
-  try{const report=await api(`/api/tax?start=${start}&end=${end}&mode=${mode}`);
-    state.lastTax=report;renderTax(report);
+  const cacheKey=`tax:${start}:${end}:${mode}`;
+  const saved=await offlineStore.get(cacheKey);
+  if(saved){
+    state.lastTax=saved;renderTax(saved);
     $('tax-dates').textContent=`${start} to ${end}`;
-  }catch(e){toast(e.message,true);}
+    if(navigator.onLine===false) return;
+  }
+  try{const report=await api(`/api/tax?start=${start}&end=${end}&mode=${mode}`);
+    state.lastTax=report;offlineStore.set(cacheKey,report);renderTax(report);
+    $('tax-dates').textContent=`${start} to ${end}`;
+  }catch(e){if(!(saved && isOfflineError(e)))toast(e.message,true);}
 }
 function renderTax(report){
   const trade=report.mode==='trade';const base=state.dashboard?.base_currency||'SEK';
@@ -2726,7 +2883,7 @@ function bindEvents(){
       await api('/api/logout',{method:'POST'});
       localStorage.removeItem('track-authed');
       state.user=null;state.dashboard=null;state.trades=[];state.cashTxns=[];
-      clearHistoryCache();showAuth();toast('Signed out');
+      clearHistoryCache();offlineStore.clearAll();showAuth();toast('Signed out');
     }catch(e){toast(e.message,true);}
   });
   window.addEventListener('resize',()=>{
@@ -2746,35 +2903,68 @@ window.__onEchartsReady = () => {
   }
 };
 
-async function startLoggedIn(prefetchedAccount=null, prefetchedHistReq=null){
+function registerServiceWorker(){
+  try{
+    if('serviceWorker' in navigator){
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(()=>{});
+    }
+  }catch(_){}
+}
+
+function saveAccountSnapshot(account){
+  if(!account || !account.authenticated) return;
+  offlineStore.set('account', {
+    authenticated: true,
+    name: account.name,
+    google: !!account.google,
+    base_currency: account.base_currency,
+    google_enabled: !!account.google_enabled
+  });
+}
+
+async function startLoggedIn(prefetchedAccount=null, prefetchedHistReq=null, hydrated=null){
   const account = prefetchedAccount || await api('/api/me?include_dashboard=true');
   state.user=account;
-  if(!state.user.authenticated){localStorage.removeItem('track-authed');showAuth();return;}
+  if(!state.user.authenticated){localStorage.removeItem('track-authed');offlineStore.clearAll();showAuth();return;}
   localStorage.setItem('track-authed','1');
-  renderAccount();showApp();nav('home');
+  saveAccountSnapshot(account);
+  if(!hydrated?.shown){
+    renderAccount();showApp();nav('home');
+  } else {
+    renderAccount();
+  }
   const mode = state.dashboardMode;
   const span = state.historyRange;
   const cachedChart = currentHistorySeries(mode, span);
   if(!cachedChart) $('history-loading').classList.remove('hidden');
-  const histReq = prefetchedHistReq || (cachedChart ? Promise.resolve(cachedChart) : fetchHistorySpan(span, mode).catch(err=>{
-    toast('Development history: '+err.message,true);
+  const histReq = prefetchedHistReq || (cachedChart && !hydrated ? Promise.resolve(cachedChart) : fetchHistorySpan(span, mode).catch(err=>{
+    if(!(cachedChart && isOfflineError(err))) toast('Development history: '+err.message,true);
     return null;
   }));
   // Render portfolio & cash balances immediately without waiting for the history chart.
   try{
     const d = account.dashboard || await api('/api/dashboard');
-    applyDashboardData(d, currentHistorySeries(mode, span), false, true);
+    const nextDashSig = JSON.stringify(d);
+    if(!hydrated || hydrated.dashSig !== nextDashSig){
+      applyDashboardData(d, currentHistorySeries(mode, span), false, true);
+    } else {
+      offlineStore.set('dashboard', d);
+    }
   }catch(error){
-    toast(error.message,true);
+    if(!(hydrated?.shown && isOfflineError(error))) toast(error.message,true);
   }
   try{
     const h = await histReq;
     if(state.historyRange === span && state.dashboardMode === mode){
       const expectedRev = state.historyRevisions[mode];
       if(h && (!expectedRev || !h.history_revision || h.history_revision === expectedRev)){
+        const nextHistSig = JSON.stringify(h);
         if(!state.history[mode]) state.history[mode] = {};
         state.history[mode][span] = h;
-        renderChart(h);
+        offlineStore.set(`history:${mode}:${span}`, h);
+        if(!hydrated || hydrated.histSig !== nextHistSig){
+          renderChart(h);
+        }
       } else if(state.dashboard && !currentHistorySeries(mode, span)){
         await loadRange(span);
       }
@@ -2787,22 +2977,65 @@ async function startLoggedIn(prefetchedAccount=null, prefetchedHistReq=null){
 }
 
 async function init(){
+  registerServiceWorker();
   bindEvents();applyTheme(state.theme);toggleHidden(state.hidden);
+  const wasAuthed = localStorage.getItem('track-authed') === '1';
+  const mode = state.dashboardMode;
+  const span = state.historyRange;
+  const hydrated = { shown: false, dashSig: '', histSig: '' };
+
+  // Step A (0 ms): Hydrate immediately from IndexedDB so full portfolio & chart render even offline.
+  if(wasAuthed){
+    try{
+      const [cachedAcc, cachedDash, cachedHist] = await Promise.all([
+        offlineStore.get('account'),
+        offlineStore.get('dashboard'),
+        offlineStore.get(`history:${mode}:${span}`)
+      ]);
+      if(cachedAcc?.authenticated && cachedDash){
+        state.user = cachedAcc;
+        state.dashboard = cachedDash;
+        hydrated.dashSig = JSON.stringify(cachedDash);
+        const revs = cachedDash.history_revisions || { investments: cachedDash.history_revision || null, cash: null, nav: null };
+        for(const m of ['investments','cash','nav']){
+          if(revs[m]) state.historyRevisions[m] = revs[m];
+        }
+        if(cachedHist){
+          if(!state.history[mode]) state.history[mode] = {};
+          state.history[mode][span] = cachedHist;
+          hydrated.histSig = JSON.stringify(cachedHist);
+        }
+        renderAccount();showApp();nav('home');renderDashboard();
+        if(cachedHist) renderChart(cachedHist);
+        hydrated.shown = true;
+      }
+    }catch(_){}
+  }
+
+  // If offline and already rendered from IndexedDB, stay cleanly offline with zero console/UI errors.
+  if(hydrated.shown && typeof navigator !== 'undefined' && navigator.onLine === false){
+    return;
+  }
+
+  // Step B (Background Revalidate): Fetch live data when online, suppressing noise if offline.
   try{
-    const wasAuthed = localStorage.getItem('track-authed') === '1';
     const meReq = api('/api/me?include_dashboard=true');
     const earlyHistReq = wasAuthed
-      ? fetchHistorySpan(state.historyRange, state.dashboardMode).catch(()=>null)
+      ? fetchHistorySpan(span, mode).catch(()=>null)
       : null;
     const account = await meReq;
     $('google-container').classList.toggle('hidden',!account.google_enabled);
     $('google-hint').classList.toggle('hidden',!!account.google_enabled);
     if(account.authenticated){
-      await startLoggedIn(account, earlyHistReq);
+      await startLoggedIn(account, earlyHistReq, hydrated.shown ? hydrated : null);
     }else{
       localStorage.removeItem('track-authed');
+      offlineStore.clearAll();
       showAuth();
     }
-  }catch(error){showAuth();toast(error.message,true);}
+  }catch(error){
+    if(hydrated.shown && isOfflineError(error)) return;
+    showAuth();toast(error.message,true);
+  }
 }
 init();
