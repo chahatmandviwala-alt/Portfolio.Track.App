@@ -1,0 +1,20 @@
+date;foreign_ccy;txn_type;foreign_amount;fx_rate;fee_foreign;memo
+2022-03-01;USD;Credit;5000;9.55;0;Initial USD deposit
+2022-03-10;USD;Debit;-1206.5;9.65;0;Buy ACME US
+2022-06-15;USD;Buy;2000;10.12;5;FX conversion SEK to USD
+2023-02-20;USD;Credit;987;10.45;0;Sell ACME US
+2023-05-10;EUR;Credit;2500;11.20;0;EUR transfer
+2023-05-12;EUR;Debit;-709.2;11.25;0;Buy EURO TECH
+2024-01-05;INR;Credit;100000;0.124;0;INR savings deposit
+2024-01-11;INR;Debit;-29052.5;0.1245;0;Buy IND SOFT
+2024-08-22;INR;Sell;-15000;0.1231;100;Remittance INR to SEK
+2024-11-01;SEK;Credit;50000;1.0;0;SEK cash deposit
+2024-11-05;SEK;Debit;-3151.5;1.0;0;Buy NORDIC B
+2025-05-19;USD;Debit;-500.5;9.90;0;Same-day outflow before inflow test
+2025-05-19;USD;Credit;800;9.95;0;Same-day inflow processed first
+2026-01-10 14:30;EUR;Sell;-400;11.05;2;EUR cash withdrawal
+2026-06-18 17:00;USD;Debit;-15512.5;9.60;0;Buy CRYPTO COIN
+2026-06-18 17:00;USD;Credit;16000;9.62;0;Top-up USD for crypto
+2026-10-20 17:00;USD;Credit;452.93;9.78;0;Sell ACME US
+2026-11-25 17:00;EUR;Debit;-218;10.92;0;Buy EURO TECH
+2026-12-04 17:00;INR;Credit;8531.45;0.1055;0;Sell IND SOFT

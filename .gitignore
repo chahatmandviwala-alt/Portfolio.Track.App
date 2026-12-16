@@ -23,6 +23,8 @@ cash_txns.csv
 portfolio_trades.csv
 cash_txns_*.csv
 portfolio_trades_*.csv
+!tests/parity/fixtures/cash_txns.csv
+!tests/parity/fixtures/portfolio_trades.csv
 data/
 tmp/
 *.sqlite
