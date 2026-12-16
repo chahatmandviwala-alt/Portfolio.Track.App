@@ -1,0 +1,58 @@
+{
+  "currency": "INR",
+  "mode": "base",
+  "rows": [
+    {
+      "asset": "ACME US",
+      "buy_value": 10769.520625000001,
+      "currency": "USD",
+      "quantity_sold": 9.25,
+      "realized": 3974.4803749999983,
+      "sell_value": 14744.001
+    },
+    {
+      "asset": "CLOSED CO",
+      "buy_value": 3341.1000000000004,
+      "currency": "EUR",
+      "quantity_sold": 10.0,
+      "realized": 808.9499999999998,
+      "sell_value": 4150.05
+    },
+    {
+      "asset": "EURO TECH",
+      "buy_value": 2991.9375000000005,
+      "currency": "EUR",
+      "quantity_sold": 3.0,
+      "realized": 593.0684999999988,
+      "sell_value": 3585.0059999999994
+    },
+    {
+      "asset": "IND SOFT",
+      "buy_value": 3071.4118875,
+      "currency": "INR",
+      "quantity_sold": 17.0,
+      "realized": 310.14621250000005,
+      "sell_value": 3381.5581
+    },
+    {
+      "asset": "SAME TS CO",
+      "buy_value": 1981.98,
+      "currency": "USD",
+      "quantity_sold": 4.0,
+      "realized": 191.07000000000016,
+      "sell_value": 2173.05
+    },
+    {
+      "asset": "OVERSELL TEST",
+      "buy_value": 1182.0,
+      "currency": "USD",
+      "quantity_sold": 3.0,
+      "realized": 105.0,
+      "sell_value": 1287.0
+    }
+  ],
+  "total": 5982.715087499997,
+  "warnings": [
+    "OVERSELL TEST: sell exceeds earlier buys by 2 units (unmatched amount excluded from FIFO P/L)."
+  ]
+}

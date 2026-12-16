@@ -1,0 +1,64 @@
+{
+  "currency": "SEK",
+  "mode": "base",
+  "rows": [
+    {
+      "asset": "ACME US",
+      "buy_value": 3201.7493750000003,
+      "currency": "USD",
+      "quantity_sold": 2.75,
+      "realized": 1227.9060249999998,
+      "sell_value": 4429.6554,
+      "ticker": "ACME",
+      "type": "Stock"
+    },
+    {
+      "asset": "OVERSELL TEST",
+      "buy_value": 1182.0,
+      "currency": "USD",
+      "quantity_sold": 3.0,
+      "realized": 105.0,
+      "sell_value": 1287.0,
+      "ticker": "OVRS",
+      "type": "Stock"
+    },
+    {
+      "asset": "IND SOFT",
+      "buy_value": 904.2590625,
+      "currency": "INR",
+      "quantity_sold": 5.0,
+      "realized": -4.191087499999924,
+      "sell_value": 900.067975,
+      "ticker": "INDSOFT.NS",
+      "type": "Stock"
+    },
+    {
+      "asset": "EUR",
+      "asset_name": "Euro",
+      "buy_value": 6921.6,
+      "currency": "SEK",
+      "foreign_ccy": "EUR",
+      "quantity_sold": 618.0,
+      "realized": -143.14000000000033,
+      "sell_value": 6778.459999999999,
+      "ticker": "",
+      "type": "Cash"
+    },
+    {
+      "asset": "USD",
+      "asset_name": "US dollar",
+      "buy_value": 150403.0389717523,
+      "currency": "SEK",
+      "foreign_ccy": "USD",
+      "quantity_sold": 15512.5,
+      "realized": -1483.0389717523067,
+      "sell_value": 148920.0,
+      "ticker": "",
+      "type": "Cash"
+    }
+  ],
+  "total": -297.46403425230716,
+  "warnings": [
+    "OVERSELL TEST: sell exceeds earlier buys by 2 units (unmatched amount excluded from FIFO P/L)."
+  ]
+}

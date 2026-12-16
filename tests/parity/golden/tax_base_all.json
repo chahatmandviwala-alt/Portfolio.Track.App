@@ -1,0 +1,106 @@
+{
+  "currency": "SEK",
+  "mode": "base",
+  "rows": [
+    {
+      "asset": "ACME US",
+      "buy_value": 10769.520625000001,
+      "currency": "USD",
+      "quantity_sold": 9.25,
+      "realized": 3973.7622749999996,
+      "sell_value": 14743.2829,
+      "ticker": "ACME",
+      "type": "Stock"
+    },
+    {
+      "asset": "CLOSED CO",
+      "buy_value": 3341.1000000000004,
+      "currency": "EUR",
+      "quantity_sold": 10.0,
+      "realized": 808.9499999999998,
+      "sell_value": 4150.05,
+      "ticker": "CLOSED.PA",
+      "type": "Stock"
+    },
+    {
+      "asset": "EURO TECH",
+      "buy_value": 2991.9375000000005,
+      "currency": "EUR",
+      "quantity_sold": 3.0,
+      "realized": 593.0684999999988,
+      "sell_value": 3585.0059999999994,
+      "ticker": "EUTE.DE",
+      "type": "Stock"
+    },
+    {
+      "asset": "IND SOFT",
+      "buy_value": 3074.4808125,
+      "currency": "INR",
+      "quantity_sold": 17.0,
+      "realized": 303.69233550000064,
+      "sell_value": 3378.1731480000003,
+      "ticker": "INDSOFT.NS",
+      "type": "Stock"
+    },
+    {
+      "asset": "SAME TS CO",
+      "buy_value": 1981.98,
+      "currency": "USD",
+      "quantity_sold": 4.0,
+      "realized": 191.07000000000016,
+      "sell_value": 2173.05,
+      "ticker": "SAMETS",
+      "type": "Stock"
+    },
+    {
+      "asset": "OVERSELL TEST",
+      "buy_value": 1182.0,
+      "currency": "USD",
+      "quantity_sold": 3.0,
+      "realized": 105.0,
+      "sell_value": 1287.0,
+      "ticker": "OVRS",
+      "type": "Stock"
+    },
+    {
+      "asset": "INR",
+      "asset_name": "Indian rupee",
+      "buy_value": 5462.51,
+      "currency": "SEK",
+      "foreign_ccy": "INR",
+      "quantity_sold": 44052.5,
+      "realized": -11.2837499999996,
+      "sell_value": 5451.22625,
+      "ticker": "",
+      "type": "Cash"
+    },
+    {
+      "asset": "EUR",
+      "asset_name": "Euro",
+      "buy_value": 14864.640000000001,
+      "currency": "SEK",
+      "foreign_ccy": "EUR",
+      "quantity_sold": 1327.2,
+      "realized": -107.67999999999938,
+      "sell_value": 14756.960000000001,
+      "ticker": "",
+      "type": "Cash"
+    },
+    {
+      "asset": "USD",
+      "asset_name": "US dollar",
+      "buy_value": 166863.27554915485,
+      "currency": "SEK",
+      "foreign_ccy": "USD",
+      "quantity_sold": 17219.5,
+      "realized": -1345.600549154853,
+      "sell_value": 165517.675,
+      "ticker": "",
+      "type": "Cash"
+    }
+  ],
+  "total": 4510.978811345147,
+  "warnings": [
+    "OVERSELL TEST: sell exceeds earlier buys by 2 units (unmatched amount excluded from FIFO P/L)."
+  ]
+}

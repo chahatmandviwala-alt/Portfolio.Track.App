@@ -1,0 +1,1119 @@
+{
+  "baseline": -2672.24,
+  "development": -335.46,
+  "estimated_assets": [],
+  "excluded_assets": [],
+  "history_revision": "aa2b3cb41e7edcb5cf2ff638b8044a2c",
+  "mode": "cash",
+  "points": [
+    {
+      "date": "2026-06-16",
+      "invested": 139217.46,
+      "portfolio_value": 136465.71,
+      "value": 0.0
+    },
+    {
+      "date": "2026-06-17",
+      "invested": 139217.46,
+      "portfolio_value": 136698.52,
+      "value": 232.81
+    },
+    {
+      "date": "2026-06-18",
+      "invested": 142734.42,
+      "portfolio_value": 141645.25,
+      "value": 179.54
+    },
+    {
+      "date": "2026-06-19",
+      "invested": 142734.42,
+      "portfolio_value": 141902.28,
+      "value": 436.57
+    },
+    {
+      "date": "2026-06-20",
+      "invested": 142734.42,
+      "portfolio_value": 141902.28,
+      "value": 436.57
+    },
+    {
+      "date": "2026-06-21",
+      "invested": 142734.42,
+      "portfolio_value": 141902.28,
+      "value": 436.57
+    },
+    {
+      "date": "2026-06-22",
+      "invested": 142734.42,
+      "portfolio_value": 142679.28,
+      "value": 1213.57
+    },
+    {
+      "date": "2026-06-23",
+      "invested": 142734.42,
+      "portfolio_value": 142933.28,
+      "value": 1467.56
+    },
+    {
+      "date": "2026-06-24",
+      "invested": 142734.42,
+      "portfolio_value": 143181.28,
+      "value": 1715.57
+    },
+    {
+      "date": "2026-06-25",
+      "invested": 142734.42,
+      "portfolio_value": 143421.3,
+      "value": 1955.59
+    },
+    {
+      "date": "2026-06-26",
+      "invested": 142734.42,
+      "portfolio_value": 143651.42,
+      "value": 2185.71
+    },
+    {
+      "date": "2026-06-27",
+      "invested": 142734.42,
+      "portfolio_value": 143651.42,
+      "value": 2185.71
+    },
+    {
+      "date": "2026-06-28",
+      "invested": 142734.42,
+      "portfolio_value": 143651.42,
+      "value": 2185.71
+    },
+    {
+      "date": "2026-06-29",
+      "invested": 142734.42,
+      "portfolio_value": 144264.19,
+      "value": 2798.48
+    },
+    {
+      "date": "2026-06-30",
+      "invested": 142734.42,
+      "portfolio_value": 144437.08,
+      "value": 2971.37
+    },
+    {
+      "date": "2026-07-01",
+      "invested": 142734.42,
+      "portfolio_value": 144591.84,
+      "value": 3126.13
+    },
+    {
+      "date": "2026-07-02",
+      "invested": 142734.42,
+      "portfolio_value": 144727.25,
+      "value": 3261.54
+    },
+    {
+      "date": "2026-07-03",
+      "invested": 142734.42,
+      "portfolio_value": 144842.18,
+      "value": 3376.46
+    },
+    {
+      "date": "2026-07-04",
+      "invested": 142734.42,
+      "portfolio_value": 144842.18,
+      "value": 3376.46
+    },
+    {
+      "date": "2026-07-05",
+      "invested": 142734.42,
+      "portfolio_value": 144842.18,
+      "value": 3376.46
+    },
+    {
+      "date": "2026-07-06",
+      "invested": 142734.42,
+      "portfolio_value": 145055.73,
+      "value": 3590.02
+    },
+    {
+      "date": "2026-07-07",
+      "invested": 142734.42,
+      "portfolio_value": 145081.24,
+      "value": 3615.53
+    },
+    {
+      "date": "2026-07-08",
+      "invested": 142734.42,
+      "portfolio_value": 145083.49,
+      "value": 3617.78
+    },
+    {
+      "date": "2026-07-09",
+      "invested": 142734.42,
+      "portfolio_value": 145062.31,
+      "value": 3596.59
+    },
+    {
+      "date": "2026-07-10",
+      "invested": 142734.42,
+      "portfolio_value": 145018.05,
+      "value": 3552.34
+    },
+    {
+      "date": "2026-07-11",
+      "invested": 142734.42,
+      "portfolio_value": 145018.05,
+      "value": 3552.34
+    },
+    {
+      "date": "2026-07-12",
+      "invested": 142734.42,
+      "portfolio_value": 145018.05,
+      "value": 3552.34
+    },
+    {
+      "date": "2026-07-13",
+      "invested": 142734.42,
+      "portfolio_value": 144750.64,
+      "value": 3284.93
+    },
+    {
+      "date": "2026-07-14",
+      "invested": 142734.42,
+      "portfolio_value": 144619.1,
+      "value": 3153.39
+    },
+    {
+      "date": "2026-07-15",
+      "invested": 142734.42,
+      "portfolio_value": 144467.99,
+      "value": 3002.28
+    },
+    {
+      "date": "2026-07-16",
+      "invested": 142734.42,
+      "portfolio_value": 144298.48,
+      "value": 2832.76
+    },
+    {
+      "date": "2026-07-17",
+      "invested": 142734.42,
+      "portfolio_value": 144112.08,
+      "value": 2646.37
+    },
+    {
+      "date": "2026-07-18",
+      "invested": 142734.42,
+      "portfolio_value": 144112.08,
+      "value": 2646.37
+    },
+    {
+      "date": "2026-07-19",
+      "invested": 142734.42,
+      "portfolio_value": 144112.08,
+      "value": 2646.37
+    },
+    {
+      "date": "2026-07-20",
+      "invested": 142734.42,
+      "portfolio_value": 143466.65,
+      "value": 2000.94
+    },
+    {
+      "date": "2026-07-21",
+      "invested": 142734.42,
+      "portfolio_value": 143228.64,
+      "value": 1762.93
+    },
+    {
+      "date": "2026-07-22",
+      "invested": 142734.42,
+      "portfolio_value": 142982.31,
+      "value": 1516.59
+    },
+    {
+      "date": "2026-07-23",
+      "invested": 142734.42,
+      "portfolio_value": 142729.66,
+      "value": 1263.95
+    },
+    {
+      "date": "2026-07-24",
+      "invested": 142734.42,
+      "portfolio_value": 142472.8,
+      "value": 1007.09
+    },
+    {
+      "date": "2026-07-25",
+      "invested": 142734.42,
+      "portfolio_value": 142472.8,
+      "value": 1007.09
+    },
+    {
+      "date": "2026-07-26",
+      "invested": 142734.42,
+      "portfolio_value": 142472.8,
+      "value": 1007.09
+    },
+    {
+      "date": "2026-07-27",
+      "invested": 142734.42,
+      "portfolio_value": 141697.45,
+      "value": 231.74
+    },
+    {
+      "date": "2026-07-28",
+      "invested": 142734.42,
+      "portfolio_value": 141444.43,
+      "value": -21.29
+    },
+    {
+      "date": "2026-07-29",
+      "invested": 142734.42,
+      "portfolio_value": 141197.58,
+      "value": -268.13
+    },
+    {
+      "date": "2026-07-30",
+      "invested": 142734.42,
+      "portfolio_value": 140958.85,
+      "value": -506.86
+    },
+    {
+      "date": "2026-07-31",
+      "invested": 142734.42,
+      "portfolio_value": 140730.21,
+      "value": -735.5
+    },
+    {
+      "date": "2026-08-01",
+      "invested": 142734.42,
+      "portfolio_value": 140730.21,
+      "value": -735.5
+    },
+    {
+      "date": "2026-08-02",
+      "invested": 142734.42,
+      "portfolio_value": 140730.21,
+      "value": -735.5
+    },
+    {
+      "date": "2026-08-03",
+      "invested": 142734.42,
+      "portfolio_value": 140122.93,
+      "value": -1342.78
+    },
+    {
+      "date": "2026-08-04",
+      "invested": 142734.42,
+      "portfolio_value": 139952.12,
+      "value": -1513.59
+    },
+    {
+      "date": "2026-08-05",
+      "invested": 142734.42,
+      "portfolio_value": 139799.59,
+      "value": -1666.12
+    },
+    {
+      "date": "2026-08-06",
+      "invested": 142734.42,
+      "portfolio_value": 139666.53,
+      "value": -1799.19
+    },
+    {
+      "date": "2026-08-07",
+      "invested": 142734.42,
+      "portfolio_value": 139554.07,
+      "value": -1911.65
+    },
+    {
+      "date": "2026-08-08",
+      "invested": 142734.42,
+      "portfolio_value": 139554.07,
+      "value": -1911.65
+    },
+    {
+      "date": "2026-08-09",
+      "invested": 142734.42,
+      "portfolio_value": 139554.07,
+      "value": -1911.65
+    },
+    {
+      "date": "2026-08-10",
+      "invested": 142734.42,
+      "portfolio_value": 139348.23,
+      "value": -2117.48
+    },
+    {
+      "date": "2026-08-11",
+      "invested": 142734.42,
+      "portfolio_value": 139325.36,
+      "value": -2140.36
+    },
+    {
+      "date": "2026-08-12",
+      "invested": 142734.42,
+      "portfolio_value": 139325.77,
+      "value": -2139.94
+    },
+    {
+      "date": "2026-08-13",
+      "invested": 142734.42,
+      "portfolio_value": 139349.58,
+      "value": -2116.13
+    },
+    {
+      "date": "2026-08-14",
+      "invested": 142734.42,
+      "portfolio_value": 139396.5,
+      "value": -2069.21
+    },
+    {
+      "date": "2026-08-15",
+      "invested": 142734.42,
+      "portfolio_value": 139396.5,
+      "value": -2069.21
+    },
+    {
+      "date": "2026-08-16",
+      "invested": 142734.42,
+      "portfolio_value": 139396.5,
+      "value": -2069.21
+    },
+    {
+      "date": "2026-08-17",
+      "invested": 142734.42,
+      "portfolio_value": 139671.47,
+      "value": -1794.25
+    },
+    {
+      "date": "2026-08-18",
+      "invested": 142734.42,
+      "portfolio_value": 139805.36,
+      "value": -1660.36
+    },
+    {
+      "date": "2026-08-19",
+      "invested": 142734.42,
+      "portfolio_value": 139958.73,
+      "value": -1506.99
+    },
+    {
+      "date": "2026-08-20",
+      "invested": 142734.42,
+      "portfolio_value": 140130.28,
+      "value": -1335.43
+    },
+    {
+      "date": "2026-08-21",
+      "invested": 142734.42,
+      "portfolio_value": 140318.71,
+      "value": -1147.0
+    },
+    {
+      "date": "2026-08-22",
+      "invested": 142734.42,
+      "portfolio_value": 140318.71,
+      "value": -1147.0
+    },
+    {
+      "date": "2026-08-23",
+      "invested": 142734.42,
+      "portfolio_value": 140318.71,
+      "value": -1147.0
+    },
+    {
+      "date": "2026-08-24",
+      "invested": 142734.42,
+      "portfolio_value": 140969.14,
+      "value": -496.57
+    },
+    {
+      "date": "2026-08-25",
+      "invested": 142734.42,
+      "portfolio_value": 141208.51,
+      "value": -257.2
+    },
+    {
+      "date": "2026-08-26",
+      "invested": 142734.42,
+      "portfolio_value": 141455.97,
+      "value": -9.74
+    },
+    {
+      "date": "2026-08-27",
+      "invested": 142734.42,
+      "portfolio_value": 141709.57,
+      "value": 243.85
+    },
+    {
+      "date": "2026-08-28",
+      "invested": 142734.42,
+      "portfolio_value": 141967.23,
+      "value": 501.52
+    },
+    {
+      "date": "2026-08-29",
+      "invested": 142734.42,
+      "portfolio_value": 141967.23,
+      "value": 501.52
+    },
+    {
+      "date": "2026-08-30",
+      "invested": 142734.42,
+      "portfolio_value": 141967.23,
+      "value": 501.52
+    },
+    {
+      "date": "2026-08-31",
+      "invested": 142734.42,
+      "portfolio_value": 142743.67,
+      "value": 1277.96
+    },
+    {
+      "date": "2026-09-01",
+      "invested": 142734.42,
+      "portfolio_value": 142996.71,
+      "value": 1531.0
+    },
+    {
+      "date": "2026-09-02",
+      "invested": 142734.42,
+      "portfolio_value": 143243.34,
+      "value": 1777.63
+    },
+    {
+      "date": "2026-09-03",
+      "invested": 142734.42,
+      "portfolio_value": 143481.71,
+      "value": 2015.99
+    },
+    {
+      "date": "2026-09-04",
+      "invested": 142734.42,
+      "portfolio_value": 143709.74,
+      "value": 2244.02
+    },
+    {
+      "date": "2026-09-05",
+      "invested": 142734.42,
+      "portfolio_value": 143709.74,
+      "value": 2244.02
+    },
+    {
+      "date": "2026-09-06",
+      "invested": 142734.42,
+      "portfolio_value": 143709.74,
+      "value": 2244.02
+    },
+    {
+      "date": "2026-09-07",
+      "invested": 142734.42,
+      "portfolio_value": 144314.39,
+      "value": 2848.68
+    },
+    {
+      "date": "2026-09-08",
+      "invested": 142734.42,
+      "portfolio_value": 144483.99,
+      "value": 3018.28
+    },
+    {
+      "date": "2026-09-09",
+      "invested": 142734.42,
+      "portfolio_value": 144635.23,
+      "value": 3169.52
+    },
+    {
+      "date": "2026-09-10",
+      "invested": 142734.42,
+      "portfolio_value": 144766.89,
+      "value": 3301.17
+    },
+    {
+      "date": "2026-09-11",
+      "invested": 142734.42,
+      "portfolio_value": 144877.88,
+      "value": 3412.17
+    },
+    {
+      "date": "2026-09-12",
+      "invested": 142734.42,
+      "portfolio_value": 144877.88,
+      "value": 3412.17
+    },
+    {
+      "date": "2026-09-13",
+      "invested": 142734.42,
+      "portfolio_value": 144877.88,
+      "value": 3412.17
+    },
+    {
+      "date": "2026-09-14",
+      "invested": 142734.42,
+      "portfolio_value": 145078.81,
+      "value": 3613.1
+    },
+    {
+      "date": "2026-09-15",
+      "invested": 142734.42,
+      "portfolio_value": 145100.0,
+      "value": 3634.29
+    },
+    {
+      "date": "2026-09-16",
+      "invested": 142734.42,
+      "portfolio_value": 145097.88,
+      "value": 3632.16
+    },
+    {
+      "date": "2026-09-17",
+      "invested": 142734.42,
+      "portfolio_value": 145072.35,
+      "value": 3606.64
+    },
+    {
+      "date": "2026-09-18",
+      "invested": 142734.42,
+      "portfolio_value": 145023.76,
+      "value": 3558.05
+    },
+    {
+      "date": "2026-09-19",
+      "invested": 142734.42,
+      "portfolio_value": 145023.76,
+      "value": 3558.05
+    },
+    {
+      "date": "2026-09-20",
+      "invested": 142734.42,
+      "portfolio_value": 145023.76,
+      "value": 3558.05
+    },
+    {
+      "date": "2026-09-21",
+      "invested": 142734.42,
+      "portfolio_value": 144744.16,
+      "value": 3278.45
+    },
+    {
+      "date": "2026-09-22",
+      "invested": 142734.42,
+      "portfolio_value": 144608.87,
+      "value": 3143.16
+    },
+    {
+      "date": "2026-09-23",
+      "invested": 142734.42,
+      "portfolio_value": 144454.2,
+      "value": 2988.49
+    },
+    {
+      "date": "2026-09-24",
+      "invested": 142734.42,
+      "portfolio_value": 144281.46,
+      "value": 2815.75
+    },
+    {
+      "date": "2026-09-25",
+      "invested": 142734.42,
+      "portfolio_value": 144092.02,
+      "value": 2626.31
+    },
+    {
+      "date": "2026-09-26",
+      "invested": 142734.42,
+      "portfolio_value": 144092.02,
+      "value": 2626.31
+    },
+    {
+      "date": "2026-09-27",
+      "invested": 142734.42,
+      "portfolio_value": 144092.02,
+      "value": 2626.31
+    },
+    {
+      "date": "2026-09-28",
+      "invested": 142734.42,
+      "portfolio_value": 143439.48,
+      "value": 1973.77
+    },
+    {
+      "date": "2026-09-29",
+      "invested": 142734.42,
+      "portfolio_value": 143199.76,
+      "value": 1734.04
+    },
+    {
+      "date": "2026-09-30",
+      "invested": 142734.42,
+      "portfolio_value": 142952.09,
+      "value": 1486.37
+    },
+    {
+      "date": "2026-10-01",
+      "invested": 142734.42,
+      "portfolio_value": 142698.52,
+      "value": 1232.8
+    },
+    {
+      "date": "2026-10-02",
+      "invested": 142734.42,
+      "portfolio_value": 142441.07,
+      "value": 975.35
+    },
+    {
+      "date": "2026-10-03",
+      "invested": 142734.42,
+      "portfolio_value": 142441.07,
+      "value": 975.35
+    },
+    {
+      "date": "2026-10-04",
+      "invested": 142734.42,
+      "portfolio_value": 142441.07,
+      "value": 975.35
+    },
+    {
+      "date": "2026-10-05",
+      "invested": 142734.42,
+      "portfolio_value": 141666.39,
+      "value": 200.68
+    },
+    {
+      "date": "2026-10-06",
+      "invested": 142734.42,
+      "portfolio_value": 141414.35,
+      "value": -51.37
+    },
+    {
+      "date": "2026-10-07",
+      "invested": 142734.42,
+      "portfolio_value": 141168.86,
+      "value": -296.85
+    },
+    {
+      "date": "2026-10-08",
+      "invested": 142734.42,
+      "portfolio_value": 140931.88,
+      "value": -533.83
+    },
+    {
+      "date": "2026-10-09",
+      "invested": 142734.42,
+      "portfolio_value": 140705.37,
+      "value": -760.35
+    },
+    {
+      "date": "2026-10-10",
+      "invested": 142734.42,
+      "portfolio_value": 140705.37,
+      "value": -760.35
+    },
+    {
+      "date": "2026-10-11",
+      "invested": 142734.42,
+      "portfolio_value": 140705.37,
+      "value": -760.35
+    },
+    {
+      "date": "2026-10-12",
+      "invested": 142734.42,
+      "portfolio_value": 140106.23,
+      "value": -1359.48
+    },
+    {
+      "date": "2026-10-13",
+      "invested": 142734.42,
+      "portfolio_value": 139938.79,
+      "value": -1526.92
+    },
+    {
+      "date": "2026-10-14",
+      "invested": 142734.42,
+      "portfolio_value": 139789.81,
+      "value": -1675.91
+    },
+    {
+      "date": "2026-10-15",
+      "invested": 142734.42,
+      "portfolio_value": 139660.53,
+      "value": -1805.19
+    },
+    {
+      "date": "2026-10-16",
+      "invested": 142734.42,
+      "portfolio_value": 139551.95,
+      "value": -1913.76
+    },
+    {
+      "date": "2026-10-17",
+      "invested": 142734.42,
+      "portfolio_value": 139551.95,
+      "value": -1913.76
+    },
+    {
+      "date": "2026-10-18",
+      "invested": 142734.42,
+      "portfolio_value": 139551.95,
+      "value": -1913.76
+    },
+    {
+      "date": "2026-10-19",
+      "invested": 142734.42,
+      "portfolio_value": 139358.73,
+      "value": -2106.98
+    },
+    {
+      "date": "2026-10-20",
+      "invested": 147164.08,
+      "portfolio_value": 143627.56,
+      "value": -2267.81
+    },
+    {
+      "date": "2026-10-21",
+      "invested": 147164.08,
+      "portfolio_value": 143629.81,
+      "value": -2265.56
+    },
+    {
+      "date": "2026-10-22",
+      "invested": 147164.08,
+      "portfolio_value": 143656.67,
+      "value": -2238.7
+    },
+    {
+      "date": "2026-10-23",
+      "invested": 147164.08,
+      "portfolio_value": 143707.86,
+      "value": -2187.51
+    },
+    {
+      "date": "2026-10-24",
+      "invested": 147164.08,
+      "portfolio_value": 143707.86,
+      "value": -2187.51
+    },
+    {
+      "date": "2026-10-25",
+      "invested": 147164.08,
+      "portfolio_value": 143707.86,
+      "value": -2187.51
+    },
+    {
+      "date": "2026-10-26",
+      "invested": 147164.08,
+      "portfolio_value": 144002.63,
+      "value": -1892.74
+    },
+    {
+      "date": "2026-10-27",
+      "invested": 147164.08,
+      "portfolio_value": 144145.28,
+      "value": -1750.09
+    },
+    {
+      "date": "2026-10-28",
+      "invested": 147164.08,
+      "portfolio_value": 144308.35,
+      "value": -1587.02
+    },
+    {
+      "date": "2026-10-29",
+      "invested": 147164.08,
+      "portfolio_value": 144490.56,
+      "value": -1404.81
+    },
+    {
+      "date": "2026-10-30",
+      "invested": 147164.08,
+      "portfolio_value": 144690.37,
+      "value": -1205.0
+    },
+    {
+      "date": "2026-10-31",
+      "invested": 147164.08,
+      "portfolio_value": 144690.37,
+      "value": -1205.0
+    },
+    {
+      "date": "2026-11-01",
+      "invested": 147164.08,
+      "portfolio_value": 144690.37,
+      "value": -1205.0
+    },
+    {
+      "date": "2026-11-02",
+      "invested": 147164.08,
+      "portfolio_value": 145378.78,
+      "value": -516.59
+    },
+    {
+      "date": "2026-11-03",
+      "invested": 147164.08,
+      "portfolio_value": 145631.78,
+      "value": -263.59
+    },
+    {
+      "date": "2026-11-04",
+      "invested": 147164.08,
+      "portfolio_value": 145893.15,
+      "value": -2.21
+    },
+    {
+      "date": "2026-11-05",
+      "invested": 147164.08,
+      "portfolio_value": 146160.85,
+      "value": 265.48
+    },
+    {
+      "date": "2026-11-06",
+      "invested": 147164.08,
+      "portfolio_value": 146432.63,
+      "value": 537.27
+    },
+    {
+      "date": "2026-11-07",
+      "invested": 147164.08,
+      "portfolio_value": 146432.63,
+      "value": 537.27
+    },
+    {
+      "date": "2026-11-08",
+      "invested": 147164.08,
+      "portfolio_value": 146432.63,
+      "value": 537.27
+    },
+    {
+      "date": "2026-11-09",
+      "invested": 147164.08,
+      "portfolio_value": 147250.79,
+      "value": 1355.42
+    },
+    {
+      "date": "2026-11-10",
+      "invested": 147164.08,
+      "portfolio_value": 147517.07,
+      "value": 1621.7
+    },
+    {
+      "date": "2026-11-11",
+      "invested": 147164.08,
+      "portfolio_value": 147776.47,
+      "value": 1881.11
+    },
+    {
+      "date": "2026-11-12",
+      "invested": 147164.08,
+      "portfolio_value": 148027.01,
+      "value": 2131.64
+    },
+    {
+      "date": "2026-11-13",
+      "invested": 147164.08,
+      "portfolio_value": 148266.56,
+      "value": 2371.19
+    },
+    {
+      "date": "2026-11-14",
+      "invested": 147164.08,
+      "portfolio_value": 148266.56,
+      "value": 2371.19
+    },
+    {
+      "date": "2026-11-15",
+      "invested": 147164.08,
+      "portfolio_value": 148266.56,
+      "value": 2371.19
+    },
+    {
+      "date": "2026-11-16",
+      "invested": 147164.08,
+      "portfolio_value": 148900.63,
+      "value": 3005.26
+    },
+    {
+      "date": "2026-11-17",
+      "invested": 147164.08,
+      "portfolio_value": 149078.07,
+      "value": 3182.7
+    },
+    {
+      "date": "2026-11-18",
+      "invested": 147164.08,
+      "portfolio_value": 149236.08,
+      "value": 3340.72
+    },
+    {
+      "date": "2026-11-19",
+      "invested": 147164.08,
+      "portfolio_value": 149373.34,
+      "value": 3477.97
+    },
+    {
+      "date": "2026-11-20",
+      "invested": 147164.08,
+      "portfolio_value": 149488.78,
+      "value": 3593.41
+    },
+    {
+      "date": "2026-11-21",
+      "invested": 147164.08,
+      "portfolio_value": 149488.78,
+      "value": 3593.41
+    },
+    {
+      "date": "2026-11-22",
+      "invested": 147164.08,
+      "portfolio_value": 149488.78,
+      "value": 3593.41
+    },
+    {
+      "date": "2026-11-23",
+      "invested": 147164.08,
+      "portfolio_value": 149695.67,
+      "value": 3800.3
+    },
+    {
+      "date": "2026-11-24",
+      "invested": 147164.08,
+      "portfolio_value": 149716.26,
+      "value": 3820.9
+    },
+    {
+      "date": "2026-11-25",
+      "invested": 144722.48,
+      "portfolio_value": 147279.31,
+      "value": 3764.5
+    },
+    {
+      "date": "2026-11-26",
+      "invested": 144722.48,
+      "portfolio_value": 147254.79,
+      "value": 3739.98
+    },
+    {
+      "date": "2026-11-27",
+      "invested": 144722.48,
+      "portfolio_value": 147206.21,
+      "value": 3691.4
+    },
+    {
+      "date": "2026-11-28",
+      "invested": 144722.48,
+      "portfolio_value": 147206.21,
+      "value": 3691.4
+    },
+    {
+      "date": "2026-11-29",
+      "invested": 144722.48,
+      "portfolio_value": 147206.21,
+      "value": 3691.4
+    },
+    {
+      "date": "2026-11-30",
+      "invested": 144722.48,
+      "portfolio_value": 146921.38,
+      "value": 3406.58
+    },
+    {
+      "date": "2026-12-01",
+      "invested": 144722.48,
+      "portfolio_value": 146782.6,
+      "value": 3267.79
+    },
+    {
+      "date": "2026-12-02",
+      "invested": 144722.48,
+      "portfolio_value": 146623.64,
+      "value": 3108.83
+    },
+    {
+      "date": "2026-12-03",
+      "invested": 144722.48,
+      "portfolio_value": 146445.78,
+      "value": 2930.98
+    },
+    {
+      "date": "2026-12-04",
+      "invested": 145622.55,
+      "portfolio_value": 147115.48,
+      "value": 2700.6
+    },
+    {
+      "date": "2026-12-05",
+      "invested": 145622.55,
+      "portfolio_value": 147115.48,
+      "value": 2700.6
+    },
+    {
+      "date": "2026-12-06",
+      "invested": 145622.55,
+      "portfolio_value": 147115.48,
+      "value": 2700.6
+    },
+    {
+      "date": "2026-12-07",
+      "invested": 145622.55,
+      "portfolio_value": 146435.34,
+      "value": 2020.46
+    },
+    {
+      "date": "2026-12-08",
+      "invested": 145622.55,
+      "portfolio_value": 146185.92,
+      "value": 1771.04
+    },
+    {
+      "date": "2026-12-09",
+      "invested": 145622.55,
+      "portfolio_value": 145928.45,
+      "value": 1513.58
+    },
+    {
+      "date": "2026-12-10",
+      "invested": 145622.55,
+      "portfolio_value": 145664.97,
+      "value": 1250.1
+    },
+    {
+      "date": "2026-12-11",
+      "invested": 145622.55,
+      "portfolio_value": 145397.71,
+      "value": 982.83
+    },
+    {
+      "date": "2026-12-12",
+      "invested": 145622.55,
+      "portfolio_value": 145397.71,
+      "value": 982.83
+    },
+    {
+      "date": "2026-12-13",
+      "invested": 145622.55,
+      "portfolio_value": 145397.71,
+      "value": 982.83
+    },
+    {
+      "date": "2026-12-14",
+      "invested": 145622.55,
+      "portfolio_value": 144594.43,
+      "value": 179.56
+    },
+    {
+      "date": "2026-12-15",
+      "invested": 145622.55,
+      "portfolio_value": 144333.49,
+      "value": -81.39
+    },
+    {
+      "date": "2026-12-16",
+      "invested": 145622.55,
+      "portfolio_value": 144079.42,
+      "value": -335.46
+    }
+  ],
+  "price_count": 0,
+  "range": "6M",
+  "realized_total": -1464.56,
+  "source": "Daily development (Unrealized P/L + Realized P/L) using Yahoo Finance daily closes + Frankfurter FX",
+  "warnings": []
+}
