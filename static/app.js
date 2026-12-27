@@ -406,6 +406,7 @@ const localLogoByTicker = Object.freeze({
   'SPGI':'/static/logos/SPGI.png',
   'SYK':'/static/logos/SYK.png',
   '0P0000X68W.ST':'/static/logos/PRIOR.jpeg',
+  'CRISIL.NS':'/static/logos/CRISIL.PNG',
 
   
 });
